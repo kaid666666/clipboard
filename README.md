@@ -58,7 +58,7 @@ clipboard_logger/
 - **预览窗口增强**：支持窗口最大化，在暗色主题下可见光标。
 
 
-*注意：发布版本主要包含 `dist` 目录下的 `.exe` 文件、`clipboard_log.json` 和 `README.md`。 `clipboard_log.json` 会在程序首次运行时自动创建。*
+*注意：`clipboard_log.json`、`clipboard_images/`、设置和错误日志均为本地运行数据，不包含在源码仓库或发布包中。*
 
 ## 使用方法
 
@@ -340,7 +340,7 @@ clipboard_logger/
 
 ## 反馈与贡献
 
-欢迎通过 [Issue](https://github.com/kaid666666/clipboard/issues) 反馈 Bug 或提出建议，也欢迎提交 Pull Request。参与前请阅读 [贡献指南](CONTRIBUTING.md)；安全问题请按 [安全政策](SECURITY.md) 私下报告。
+欢迎通过 [Issue](https://github.com/kaid666666/clipboard/issues) 反馈 Bug 或提出建议，也欢迎提交 Pull Request。参与前请阅读 [贡献指南](CONTRIBUTING.md)与[社区行为准则](CODE_OF_CONDUCT.md)；安全问题请按 [安全政策](SECURITY.md) 私下报告。
 
 ## 致谢
 
