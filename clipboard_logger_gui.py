@@ -42,7 +42,8 @@ class ClipboardLoggerApp:
         self.root = root
         root.title("剪贴板记录器")
         try:
-            root.minsize(820, 460)
+            min_width, min_height = self._scaled_min_window_size(root)
+            root.minsize(min_width, min_height)
         except Exception:
             pass
 
@@ -322,26 +323,30 @@ class ClipboardLoggerApp:
         self.main_paned.add(self.side_panel, stretch="never", minsize=240)
 
         # 右侧面板（内层用于 padding）
-        self.side_panel_inner = tk.Frame(self.side_panel)
+        self.side_panel_inner = ttk.Notebook(self.side_panel)
         self.side_panel_inner.pack(
             fill="both",
             expand=True,
             padx=preset["side_inner_padx"],
             pady=preset["side_inner_pady"],
         )
+        self.filter_panel = tk.Frame(self.side_panel_inner)
+        self.actions_panel = tk.Frame(self.side_panel_inner)
+        self.side_panel_inner.add(self.filter_panel, text="筛选与分类")
+        self.side_panel_inner.add(self.actions_panel, text="记录操作")
 
         self.side_search_title = tk.Label(
-            self.side_panel_inner,
+            self.filter_panel,
             text="搜索过滤",
             anchor="w",
             font=preset["title_font"],
         )
         self.side_search_title.pack(fill="x")
 
-        self.side_search_entry = tk.Entry(self.side_panel_inner, textvariable=self.search_var)
+        self.side_search_entry = tk.Entry(self.filter_panel, textvariable=self.search_var)
         self.side_search_entry.pack(fill="x", pady=(6, 6))
         self.search_var.trace_add("write", self._on_search_changed)
-        self.side_search_controls = tk.Frame(self.side_panel_inner)
+        self.side_search_controls = tk.Frame(self.filter_panel)
         self.side_search_controls.pack(fill="x", pady=(0, 12))
 
         self.btn_clear_search = tk.Button(
@@ -360,7 +365,7 @@ class ClipboardLoggerApp:
         )
         self.chk_only_pinned.pack(side="right")
 
-        self.sort_controls = tk.Frame(self.side_panel_inner)
+        self.sort_controls = tk.Frame(self.filter_panel)
         self.sort_controls.pack(fill="x", pady=(0, 12))
         self.sort_label = tk.Label(self.sort_controls, text="排序", anchor="w")
         self.sort_label.pack(side="left")
@@ -377,18 +382,18 @@ class ClipboardLoggerApp:
         self.sort_menu.pack(side="right", fill="x", expand=True, padx=(8, 0))
 
         self.side_folders_title = tk.Label(
-            self.side_panel_inner,
+            self.filter_panel,
             text="文件夹分类",
             anchor="w",
             font=preset["title_font"],
         )
         self.side_folders_title.pack(fill="x")
 
-        self.folder_listbox = tk.Listbox(self.side_panel_inner, height=7, activestyle="none")
+        self.folder_listbox = tk.Listbox(self.filter_panel, height=5, activestyle="none")
         self.folder_listbox.pack(fill="x", pady=(6, 6))
         self.folder_listbox.bind("<<ListboxSelect>>", self.on_folder_select)
 
-        self.folder_buttons_frame = tk.Frame(self.side_panel_inner)
+        self.folder_buttons_frame = tk.Frame(self.filter_panel)
         self.folder_buttons_frame.pack(fill="x", pady=(0, 12))
 
         self.btn_new_folder = tk.Button(
@@ -415,7 +420,7 @@ class ClipboardLoggerApp:
             pass
 
         self.side_help_title = tk.Label(
-            self.side_panel_inner,
+            self.actions_panel,
             text="使用说明",
             anchor="w",
             font=preset["title_font"],
@@ -423,8 +428,9 @@ class ClipboardLoggerApp:
         self.side_help_title.pack(fill="x")
 
         self.side_help_body = tk.Text(
-            self.side_panel_inner,
-            height=8,
+            self.actions_panel,
+            height=4,
+            width=1,
             wrap="char",
             bd=0,
             highlightthickness=0,
@@ -439,10 +445,10 @@ class ClipboardLoggerApp:
         self._set_help_text(self._get_sidebar_help_text())
         self.side_help_body.pack(fill="x", pady=(6, 12))
 
-        ttk.Separator(self.side_panel_inner, orient="horizontal").pack(fill="x", pady=(0, 12))
+        ttk.Separator(self.actions_panel, orient="horizontal").pack(fill="x", pady=(0, 12))
 
         self.side_actions_title = tk.Label(
-            self.side_panel_inner,
+            self.actions_panel,
             text="快捷操作",
             anchor="w",
             font=preset["title_font"],
@@ -450,7 +456,7 @@ class ClipboardLoggerApp:
         self.side_actions_title.pack(fill="x", pady=(0, 6))
 
         self.selection_context_label = tk.Label(
-            self.side_panel_inner,
+            self.actions_panel,
             text="未选择记录",
             anchor="w",
             justify="left",
@@ -458,7 +464,7 @@ class ClipboardLoggerApp:
         )
         self.selection_context_label.pack(fill="x", pady=(0, 6))
 
-        self.side_buttons_frame = tk.Frame(self.side_panel_inner)
+        self.side_buttons_frame = tk.Frame(self.actions_panel)
         self.side_buttons_frame.pack(fill="x")
 
         self.btn_preview_selected = tk.Button(
@@ -489,8 +495,6 @@ class ClipboardLoggerApp:
             self.btn_toggle_pin,
             self.btn_delete_selected,
             self.btn_export_selected,
-            self.btn_open_images_dir,
-            self.btn_open_log_file,
         ):
             btn.pack(fill="x", pady=2)
         
@@ -899,6 +903,16 @@ class ClipboardLoggerApp:
         self.apply_theme()
         self._save_ui_settings()
 
+    @staticmethod
+    def _scaled_min_window_size(root):
+        """按 Tk 的点阵缩放提高最小高度，避免高 DPI 下控件被截断。"""
+        try:
+            scale = float(root.tk.call("tk", "scaling"))
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            scale = 96 / 72
+        ratio = max(1.0, scale / (96 / 72))
+        return 820, min(800, round(460 * ratio))
+
     def _determine_ui_density(self):
         """非最大化：紧凑；最大化：正常。"""
         try:
@@ -1047,7 +1061,8 @@ class ClipboardLoggerApp:
             pass
         try:
             self.side_panel.configure(bg=theme["bg"])
-            self.side_panel_inner.configure(bg=theme["bg"])
+            self.filter_panel.configure(bg=theme["bg"])
+            self.actions_panel.configure(bg=theme["bg"])
             self.side_buttons_frame.configure(bg=theme["bg"])
             self.side_search_controls.configure(bg=theme["bg"])
             self.sort_controls.configure(bg=theme["bg"])

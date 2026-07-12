@@ -485,3 +485,21 @@ def test_shortcuts_help_lists_primary_keyboard_actions():
         assert shortcut in text
     assert "拖动记录" in text
 
+
+def test_scaled_minimum_height_grows_for_high_dpi_and_is_capped():
+    class TkApi:
+        def __init__(self, scale):
+            self.scale = scale
+
+        def call(self, *_args):
+            return self.scale
+
+    root = type("Root", (), {"tk": TkApi(96 / 72)})()
+    assert ClipboardLoggerApp._scaled_min_window_size(root) == (820, 460)
+
+    root.tk.scale = 2.0
+    assert ClipboardLoggerApp._scaled_min_window_size(root) == (820, 690)
+
+    root.tk.scale = 4.0
+    assert ClipboardLoggerApp._scaled_min_window_size(root) == (820, 800)
+
