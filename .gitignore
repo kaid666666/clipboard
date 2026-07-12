@@ -1,0 +1,47 @@
+# 日志文件
+clipboard_log.txt
+clipboard_log.json
+
+# 配置文件
+config.json
+clipboard_folders.json
+
+# Python缓存
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 虚拟环境
+venv/
+env/
+ENV/
+
+# 运行时生成的图片
+clipboard_images/
+
+# 打包产物
+dist/
+build/
+
+# IDE相关文件
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+
+# 临时文件
+*.bak
+*.tmp
+*.swp
+*~
+
+# Windows系统文件
+desktop.ini
+Thumbs.db
+ehthumbs.db
+
+# macOS系统文件
+.DS_Store
+
+# pytest缓存
+.pytest_cache/
