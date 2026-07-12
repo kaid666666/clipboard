@@ -1,5 +1,6 @@
 import tkinter as tk
 import logging
+from collections import deque
 from tkinter import scrolledtext, messagebox, ttk, filedialog, simpledialog
 import pyperclip
 import time
@@ -167,6 +168,10 @@ class ClipboardLoggerApp:
         self._history_revision = 0
         self._status_suffix = ""
         self._startup_dedup_started = False
+        self._pending_image_ingests = deque()
+        self._image_ingest_active = False
+        self._full_dedup_generation = 0
+        self._quit_requested = False
 
         self.search_var = tk.StringVar(value="")
         self.only_pinned_var = tk.BooleanVar(value=False)
@@ -538,18 +543,27 @@ class ClipboardLoggerApp:
                     self.write_log(content)
 
                 elif event_type == "new_image":
-                    image_data = event.get("image_data")
-                    if image_data:
-                        self._start_background_image_ingest(image_data)
+                    self._queue_image_ingest(event.get("image_data"))
 
                 elif event_type == "image_ingest_progress":
                     self._set_status_suffix(event.get("suffix", ""))
 
                 elif event_type == "image_ingest_ready":
-                    self._apply_image_ingest_result(event)
+                    try:
+                        self._apply_image_ingest_result(event)
+                    except Exception as e:
+                        logger.exception("应用剪贴板图片处理结果失败")
+                        self.statusbar.config(text=f"图片保存失败: {e}")
+                    finally:
+                        self._finish_image_ingest()
+
+                elif event_type == "image_ingest_failed":
+                    self.statusbar.config(text=f"图片处理失败: {event.get('message', '未知错误')}")
+                    self._finish_image_ingest()
 
                 elif event_type == "full_dedup_progress":
-                    self._set_status_suffix(event.get("suffix", ""))
+                    if event.get("generation") == self._full_dedup_generation:
+                        self._set_status_suffix(event.get("suffix", ""))
 
                 elif event_type == "full_dedup_apply":
                     self._apply_full_dedup_result(event)
@@ -585,22 +599,7 @@ class ClipboardLoggerApp:
                         self.root.withdraw()
 
                 elif event_type == "tray_quit":
-                    try:
-                        self.stop_monitoring()
-                    except Exception:
-                        pass
-                    try:
-                        # 退出前自检去重：保证落盘只有“最新一条”
-                        self._dedupe_all_sync(reason="退出自检")
-                        self.save_log(immediate=True)
-                    except Exception:
-                        pass
-                    try:
-                        if self.tray_icon:
-                            self.tray_icon.stop()
-                    except Exception:
-                        pass
-                    self.root.quit()
+                    self._request_quit()
 
                 else:
                     print(f"Unknown event: {event}")
@@ -609,6 +608,37 @@ class ClipboardLoggerApp:
             pass
         finally:
             self.root.after(100, self._process_event_queue)
+
+    def _request_quit(self):
+        if self._quit_requested:
+            return
+        self._quit_requested = True
+        self.stop_monitoring()
+        self._set_status_suffix("正在完成待处理图片…")
+        self.root.after(100, self._try_finalize_quit)
+
+    def _try_finalize_quit(self):
+        monitor_alive = bool(self.monitoring_thread and self.monitoring_thread.is_alive())
+        if (
+            monitor_alive
+            or self._image_ingest_active
+            or self._pending_image_ingests
+            or not self._event_queue.empty()
+        ):
+            self.root.after(100, self._try_finalize_quit)
+            return
+
+        try:
+            self._dedupe_all_sync(reason="退出自检")
+            self.save_log(immediate=True)
+        except Exception:
+            logger.exception("退出前保存失败")
+        try:
+            if self.tray_icon:
+                self.tray_icon.stop()
+        except Exception:
+            logger.exception("停止托盘图标失败")
+        self.root.quit()
 
     def create_tray_icon(self):
         try:
@@ -968,7 +998,8 @@ class ClipboardLoggerApp:
         self.is_monitoring = False
         self.toggle_button.config(text="开始监控")
         self.status_label.config(text="状态: 已停止")
-        self._start_background_full_dedup(reason="停止监控自检")
+        if not self._quit_requested:
+            self._start_background_full_dedup(reason="停止监控自检")
 
     def _monitor_clipboard(self):
         consecutive_errors = 0  # 连续错误计数
@@ -2226,11 +2257,29 @@ class ClipboardLoggerApp:
             except Exception as e:
                 messagebox.showerror("错误", f"清空日志文件失败: {e}", parent=self.root)
 
-    def _start_background_image_ingest(self, image_data: bytes):
+    def _queue_image_ingest(self, image_data: bytes):
         if not image_data:
             return
+        self._pending_image_ingests.append(image_data)
+        self._start_next_image_ingest()
 
-        revision = int(getattr(self, "_history_revision", 0) or 0)
+    def _start_next_image_ingest(self):
+        if self._image_ingest_active or not self._pending_image_ingests:
+            return
+        self._image_ingest_active = True
+        image_data = self._pending_image_ingests.popleft()
+        try:
+            self._start_background_image_ingest(image_data)
+        except Exception as e:
+            logger.exception("启动剪贴板图片处理失败")
+            self._enqueue_event("image_ingest_failed", message=str(e))
+
+    def _finish_image_ingest(self):
+        self._image_ingest_active = False
+        self._set_status_suffix("")
+        self._start_next_image_ingest()
+
+    def _start_background_image_ingest(self, image_data: bytes):
         images_dir = self.images_dir
 
         missing_hash_items = []
@@ -2245,7 +2294,6 @@ class ClipboardLoggerApp:
                 missing_hash_items.append((rid, os.path.join(images_dir, fname)))
 
         def worker():
-            started = time.monotonic()
             self._enqueue_event("image_ingest_progress", suffix="图片处理中…")
 
             try:
@@ -2262,8 +2310,7 @@ class ClipboardLoggerApp:
                 png_bytes = buf.getvalue()
             except Exception as e:
                 logger.exception("处理剪贴板图片失败")
-                self._enqueue_event("status", text=f"图片处理失败: {e}")
-                self._enqueue_event("image_ingest_progress", suffix="")
+                self._enqueue_event("image_ingest_failed", message=str(e))
                 return
 
             # 补齐历史图片的 image_hash（仅对缺失者，后台）
@@ -2287,14 +2334,11 @@ class ClipboardLoggerApp:
             except Exception:
                 logger.exception("补齐历史图片哈希失败")
 
-            elapsed = time.monotonic() - started
             self._enqueue_event(
                 "image_ingest_ready",
                 incoming_hash=incoming_hash,
                 png_bytes=png_bytes,
                 record_hashes=record_hashes,
-                revision=revision,
-                elapsed=elapsed,
             )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2311,7 +2355,6 @@ class ClipboardLoggerApp:
                     rec["image_hash"] = record_hashes[rid]
 
         self._upsert_image_by_hash(incoming_hash, png_bytes)
-        self._set_status_suffix("")
 
     def _upsert_image_by_hash(self, incoming_hash: str, png_bytes: bytes):
         if not incoming_hash:
@@ -2364,8 +2407,11 @@ class ClipboardLoggerApp:
         self.save_log()
 
     def _start_background_full_dedup(self, *, reason: str):
+        self._full_dedup_generation += 1
+        generation = self._full_dedup_generation
         revision = int(getattr(self, "_history_revision", 0) or 0)
         images_dir = self.images_dir
+        self._set_status_suffix(f"{reason}…")
 
         snapshot = [
             (idx, dict(rec))
@@ -2400,6 +2446,7 @@ class ClipboardLoggerApp:
                         last_report = now
                         self._enqueue_event(
                             "full_dedup_progress",
+                            generation=generation,
                             suffix=f"{reason}…(图片哈希 {i}/{total})",
                         )
             except Exception:
@@ -2424,6 +2471,7 @@ class ClipboardLoggerApp:
             self._enqueue_event(
                 "full_dedup_apply",
                 reason=reason,
+                generation=generation,
                 revision=revision,
                 history=new_history,
                 removed_image_files=removed_image_files,
@@ -2431,15 +2479,26 @@ class ClipboardLoggerApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _retry_full_dedup(self, generation: int, reason: str):
+        if generation == self._full_dedup_generation:
+            self._start_background_full_dedup(reason=reason)
+
     def _apply_full_dedup_result(self, event: dict):
         reason = event.get("reason") or "自检去重"
+        generation = event.get("generation")
+        if generation != self._full_dedup_generation:
+            return
+
         revision = event.get("revision")
         new_history = event.get("history") or []
         removed_image_files = event.get("removed_image_files") or []
 
         if revision is not None and int(getattr(self, "_history_revision", 0) or 0) != int(revision):
             self._set_status_suffix("")
-            self.root.after(800, lambda: self._start_background_full_dedup(reason=reason))
+            self.root.after(
+                800,
+                lambda: self._retry_full_dedup(int(generation), reason),
+            )
             return
 
         self.clipboard_history = [dict(r) for r in new_history if isinstance(r, dict)]
