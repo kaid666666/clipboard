@@ -1,8 +1,16 @@
 # Clipboard Logger GUI
 
-一个使用 Python 和 Tkinter 编写的简单易用的剪贴板监控工具，提供图形用户界面，可以实时记录剪贴板的文本内容变化。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB.svg)](#运行源代码文件的系统要求)
+[![Tests](https://img.shields.io/badge/tests-46%20passed-brightgreen.svg)](#技术实现)
+
+一个面向 Windows 的本地剪贴板历史管理工具。使用 Python 与 Tkinter 构建，支持文本和图片记录、搜索、分类、去重、置顶、预览、导出、托盘运行及深浅主题；数据只保存在本机。
+
+> 隐私优先：项目不会上传剪贴板内容，也不会保存搜索词；运行日志、历史、图片和本地设置默认排除在版本控制之外。
 
 ## 文件结构 
+
+```text
 clipboard_logger/
 │ clipboard_logger_gui.py - Tkinter GUI 与剪贴板监控主程序
 │ app_logging.py - 本地滚动错误日志配置
@@ -19,6 +27,7 @@ clipboard_logger/
 ├─ clipboard_images/ - 运行时生成的图片目录
 ├─ clipboard_log.json - 运行时生成的历史记录
 └─ clipboard_folders.json - 运行时生成的分类配置
+```
 
 ## 功能特点
 
@@ -327,11 +336,11 @@ clipboard_logger/
 
 ## 开源协议
 
-MIT License
+本项目采用 [MIT License](LICENSE)。
 
 ## 反馈与贡献
 
-欢迎提交 issue 反馈 Bug 或提出改进建议。  也欢迎提交 Pull Request 贡献代码。
+欢迎通过 [Issue](https://github.com/kaid666666/clipboard/issues) 反馈 Bug 或提出建议，也欢迎提交 Pull Request。参与前请阅读 [贡献指南](CONTRIBUTING.md)；安全问题请按 [安全政策](SECURITY.md) 私下报告。
 
 ## 致谢
 
@@ -339,7 +348,4 @@ MIT License
 
 ---
 
-*此文档为 Clipboard Logger GUI v6.4 版本说明，更新于 2024-07-10。*
-
-**\venv\Scripts\activate（用于作者随笔记录，你无需记住）
-完整打包命令pyinstaller --onefile --windowed --icon=clipboard.ico --add-data "clipboard.ico;." --hidden-import=win32clipboard clipboard_logger_gui.py**
+*当前维护文档更新于 2026-07-13。*

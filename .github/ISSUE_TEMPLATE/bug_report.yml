@@ -1,0 +1,41 @@
+name: 缺陷报告
+description: 报告可复现的程序问题
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 请先移除截图、日志和示例中的敏感剪贴板内容。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 实际发生了什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: "1. 启动程序\n2. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本或提交
+  - type: input
+    id: system
+    attributes:
+      label: Windows 与 Python 版本
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的错误日志
+      render: text
