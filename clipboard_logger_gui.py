@@ -421,6 +421,15 @@ class ClipboardLoggerApp:
         )
         self.side_actions_title.pack(fill="x", pady=(0, 6))
 
+        self.selection_context_label = tk.Label(
+            self.side_panel_inner,
+            text="未选择记录",
+            anchor="w",
+            justify="left",
+            font=("Segoe UI", 9),
+        )
+        self.selection_context_label.pack(fill="x", pady=(0, 6))
+
         self.side_buttons_frame = tk.Frame(self.side_panel_inner)
         self.side_buttons_frame.pack(fill="x")
 
@@ -1035,6 +1044,7 @@ class ClipboardLoggerApp:
             self.side_folders_title,
             self.side_help_title,
             self.side_actions_title,
+            self.selection_context_label,
             self.side_help_body,
         ):
             try:
@@ -1804,6 +1814,22 @@ class ClipboardLoggerApp:
     def _on_tree_selection_change(self, event=None):
         self._update_pin_ui()
 
+    def _update_selection_context(self, record=None):
+        label = getattr(self, "selection_context_label", None)
+        if label is None:
+            return
+        if not record:
+            label.configure(text="未选择记录")
+            return
+
+        type_label = self._format_record_type(record)
+        timestamp = str(record.get("timestamp", "")).strip()
+        folder_name = self.get_folder_name(record.get("folder_id")) or "未分类"
+        details = [type_label, folder_name]
+        if timestamp:
+            details.append(timestamp)
+        label.configure(text="已选择 · " + " · ".join(details))
+
     def _update_pin_ui(self):
         try:
             selected_item = self.tree.selection()
@@ -1818,6 +1844,7 @@ class ClipboardLoggerApp:
             self.btn_export_selected,
         )
         if not selected_item:
+            self._update_selection_context()
             for button in action_buttons:
                 button.configure(state=tk.DISABLED)
             self.btn_toggle_pin.configure(text="置顶选中")
@@ -1838,6 +1865,7 @@ class ClipboardLoggerApp:
         self.context_menu.entryconfig(self._menu_delete_index, state=tk.NORMAL)
 
         record = self.get_record_by_id(selected_item[0])
+        self._update_selection_context(record)
         pinned = bool(record.get("pinned")) if record else False
 
         try:

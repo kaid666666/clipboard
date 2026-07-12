@@ -345,6 +345,7 @@ def test_record_action_buttons_are_disabled_without_selection():
     app.btn_toggle_pin = Button()
     app.btn_delete_selected = Button()
     app.btn_export_selected = Button()
+    app._update_selection_context = lambda record=None: None
     app._menu_preview_index = 0
     app._menu_copy_index = 1
     app._menu_pin_index = 2
@@ -419,4 +420,31 @@ def test_record_type_labels_are_clear_and_stable():
     assert ClipboardLoggerApp._format_record_type({"type": "text"}) == "文本"
     assert ClipboardLoggerApp._format_record_type({"type": "image"}) == "图片"
     assert ClipboardLoggerApp._format_record_type({}) == "文本"
+
+
+def test_selection_context_summarizes_selected_record():
+    class Label:
+        def __init__(self):
+            self.text = ""
+
+        def configure(self, **kwargs):
+            self.text = kwargs["text"]
+
+    app = type("App", (), {})()
+    app.selection_context_label = Label()
+    app.get_folder_name = lambda folder_id: "工作" if folder_id == "work" else None
+    app._format_record_type = ClipboardLoggerApp._format_record_type
+
+    ClipboardLoggerApp._update_selection_context(
+        app,
+        {
+            "type": "image",
+            "folder_id": "work",
+            "timestamp": "2026-07-13 10:20:30",
+        },
+    )
+    assert app.selection_context_label.text == "已选择 · 图片 · 工作 · 2026-07-13 10:20:30"
+
+    ClipboardLoggerApp._update_selection_context(app)
+    assert app.selection_context_label.text == "未选择记录"
 
