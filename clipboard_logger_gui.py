@@ -37,6 +37,18 @@ except ImportError:
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
 
+
+def enable_windows_dpi_awareness():
+    """在创建首个窗口前启用 Windows Per-Monitor V2 DPI 感知。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.SetProcessDpiAwarenessContext(-4))
+    except (AttributeError, OSError):
+        return False
+
 class ClipboardLoggerApp:
     def __init__(self, root):
         self.root = root
@@ -2958,6 +2970,7 @@ class ClipboardLoggerApp:
             print(f"在树形视图中显示图片失败: {e}")
 
 if __name__ == "__main__":
+    enable_windows_dpi_awareness()
     root = tk.Tk()
     app = ClipboardLoggerApp(root)
     root.mainloop()

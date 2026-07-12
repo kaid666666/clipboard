@@ -503,3 +503,8 @@ def test_scaled_minimum_height_grows_for_high_dpi_and_is_capped():
     root.tk.scale = 4.0
     assert ClipboardLoggerApp._scaled_min_window_size(root) == (820, 800)
 
+
+def test_dpi_awareness_is_noop_outside_windows(monkeypatch):
+    monkeypatch.setattr(clipboard_logger_gui.sys, "platform", "linux")
+    assert clipboard_logger_gui.enable_windows_dpi_awareness() is False
+

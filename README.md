@@ -8,6 +8,14 @@
 
 > 隐私优先：项目不会上传剪贴板内容，也不会保存搜索词；运行日志、历史、图片和本地设置默认排除在版本控制之外。
 
+## 界面预览
+
+以下截图使用完全虚构的演示内容，不包含真实剪贴板数据。
+
+| 亮色主题 | 暗色主题 |
+| --- | --- |
+| ![剪贴板记录器亮色主题](docs/screenshots/main-light.png) | ![剪贴板记录器暗色主题](docs/screenshots/main-dark.png) |
+
 ## 文件结构 
 
 ```text
@@ -25,6 +33,7 @@ clipboard_logger/
 │ README.md - 说明文档
 ├─ tests/ - 去重规则单元测试
 ├─ .github/workflows/ci.yml - Windows 多版本自动化测试
+├─ docs/screenshots/ - 完全脱敏的产品界面截图
 ├─ clipboard_images/ - 运行时生成的图片目录
 ├─ clipboard_log.json - 运行时生成的历史记录
 └─ clipboard_folders.json - 运行时生成的分类配置
