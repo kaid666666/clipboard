@@ -159,7 +159,12 @@ class ClipboardLoggerApp:
                 "text_bg": "#ffffff",
                 "text_fg": "#000000",
                 "status_bg": "#f0f0f0",
-                "status_fg": "#000000"
+                "status_fg": "#000000",
+                "primary_bg": "#2563eb",
+                "primary_hover": "#1d4ed8",
+                "danger_bg": "#dc2626",
+                "danger_hover": "#b91c1c",
+                "muted_fg": "#5f6368",
             },
             "dark": {
                 "bg": "#2b2b2b",
@@ -169,7 +174,12 @@ class ClipboardLoggerApp:
                 "text_bg": "#1e1e1e",
                 "text_fg": "#ffffff",
                 "status_bg": "#1e1e1e",
-                "status_fg": "#ffffff"
+                "status_fg": "#ffffff",
+                "primary_bg": "#3b82f6",
+                "primary_hover": "#60a5fa",
+                "danger_bg": "#ef4444",
+                "danger_hover": "#f87171",
+                "muted_fg": "#aeb4bf",
             }
         }
         self.current_theme = self.ui_settings["theme"]
@@ -238,7 +248,24 @@ class ClipboardLoggerApp:
             command=lambda: self.change_theme("dark"),
         )
 
-        # 状态标签
+        # 产品标题与状态
+        self.header_frame = tk.Frame(root, padx=10, pady=8)
+        self.header_frame.pack(fill="x")
+        self.header_title = tk.Label(
+            self.header_frame,
+            text="剪贴板记录器",
+            anchor="w",
+            font=("Segoe UI", 16, "bold"),
+        )
+        self.header_title.pack(anchor="w")
+        self.header_subtitle = tk.Label(
+            self.header_frame,
+            text="本地保存 · 文本与图片 · 搜索分类",
+            anchor="w",
+            font=("Segoe UI", 9),
+        )
+        self.header_subtitle.pack(anchor="w", pady=(2, 0))
+
         self.status_label = tk.Label(root, text="监控状态：未启动", anchor="w", padx=10)
         self.status_label.pack(fill="x")
 
@@ -248,14 +275,23 @@ class ClipboardLoggerApp:
         self.button_frame.pack(fill="x")
 
         # 开始/停止 按钮
-        self.toggle_button = tk.Button(self.button_frame, text="▶ 开始监控", command=self.toggle_monitoring)
+        self.toggle_button = tk.Button(
+            self.button_frame,
+            text="▶ 开始监控",
+            command=self.toggle_monitoring,
+            font=("Segoe UI", 10, "bold"),
+            padx=14,
+            pady=5,
+            relief="flat",
+            cursor="hand2",
+        )
         self.toggle_button.pack(side="left")
 
         # 清理日志 按钮
         self.clear_button = tk.Button(
             self.button_frame, text="清空全部记录", command=self.clear_log, state=tk.DISABLED
         )
-        self.clear_button.pack(side="left", padx=5)
+        self.clear_button.pack(side="right")
 
         # 主区域：左侧列表 + 右侧说明/功能面板
         self.main_paned = tk.PanedWindow(
@@ -933,6 +969,12 @@ class ClipboardLoggerApp:
         
         self.root.configure(bg=theme["bg"])
         try:
+            self.header_frame.configure(bg=theme["bg"])
+            self.header_title.configure(bg=theme["bg"], fg=theme["fg"])
+            self.header_subtitle.configure(bg=theme["bg"], fg=theme["muted_fg"])
+        except Exception:
+            pass
+        try:
             self.main_paned.configure(bg=theme["bg"])
         except Exception:
             pass
@@ -961,12 +1003,7 @@ class ClipboardLoggerApp:
             fg=theme["fg"]
         )
         
-        self.toggle_button.configure(
-            bg=theme["button_bg"],
-            fg=theme["button_fg"],
-            activebackground=theme["button_bg"],
-            activeforeground=theme["button_fg"],
-        )
+        self._apply_monitor_button_style()
         self.clear_button.configure(
             bg=theme["button_bg"],
             fg=theme["button_fg"],
@@ -1062,7 +1099,6 @@ class ClipboardLoggerApp:
         except Exception:
             pass
 
-        # 表头样式
         self.style.configure(
             "Treeview.Heading",
             background=theme["button_bg"],
@@ -1070,10 +1106,22 @@ class ClipboardLoggerApp:
             font=preset.get("heading_font"),
             padding=preset.get("heading_padding"),
         )
-        
+
         self.statusbar.configure(
             bg=theme["status_bg"],
             fg=theme["status_fg"]
+        )
+
+    def _apply_monitor_button_style(self):
+        """让唯一主操作始终具备明确的开始/停止视觉语义。"""
+        theme = self.themes[self.current_theme]
+        background = theme["danger_bg"] if self.is_monitoring else theme["primary_bg"]
+        active = theme["danger_hover"] if self.is_monitoring else theme["primary_hover"]
+        self.toggle_button.configure(
+            bg=background,
+            fg="#ffffff",
+            activebackground=active,
+            activeforeground="#ffffff",
         )
 
     def toggle_monitoring(self):
@@ -1089,6 +1137,7 @@ class ClipboardLoggerApp:
         self.previous_image_hash = None
         self.is_monitoring = True
         self.toggle_button.config(text="■ 停止监控")
+        self._apply_monitor_button_style()
         self.status_label.config(text="监控状态：正在监控")
         self.monitoring_thread = threading.Thread(target=self._monitor_clipboard, daemon=True)
         self.monitoring_thread.start()
@@ -1099,6 +1148,7 @@ class ClipboardLoggerApp:
             return
         self.is_monitoring = False
         self.toggle_button.config(text="▶ 开始监控")
+        self._apply_monitor_button_style()
         self.status_label.config(text="监控状态：已停止")
         if not self._quit_requested:
             self._start_background_full_dedup(reason="停止监控自检")

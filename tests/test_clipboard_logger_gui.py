@@ -358,3 +358,33 @@ def test_folder_actions_only_enable_for_real_folder():
     assert app.btn_rename_folder.state == clipboard_logger_gui.tk.NORMAL
     assert app.btn_delete_folder.state == clipboard_logger_gui.tk.NORMAL
 
+
+def test_monitor_button_style_uses_primary_and_danger_colors():
+    class Button:
+        def __init__(self):
+            self.options = {}
+
+        def configure(self, **kwargs):
+            self.options.update(kwargs)
+
+    app = type("App", (), {})()
+    app.current_theme = "light"
+    app.themes = {
+        "light": {
+            "primary_bg": "blue",
+            "primary_hover": "navy",
+            "danger_bg": "red",
+            "danger_hover": "darkred",
+        }
+    }
+    app.toggle_button = Button()
+    app.is_monitoring = False
+
+    ClipboardLoggerApp._apply_monitor_button_style(app)
+    assert app.toggle_button.options["bg"] == "blue"
+
+    app.is_monitoring = True
+    ClipboardLoggerApp._apply_monitor_button_style(app)
+    assert app.toggle_button.options["bg"] == "red"
+    assert app.toggle_button.options["fg"] == "#ffffff"
+
