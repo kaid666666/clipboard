@@ -414,3 +414,9 @@ def test_monitor_button_style_uses_primary_and_danger_colors():
     assert app.toggle_button.options["bg"] == "red"
     assert app.toggle_button.options["fg"] == "#ffffff"
 
+
+def test_record_type_labels_are_clear_and_stable():
+    assert ClipboardLoggerApp._format_record_type({"type": "text"}) == "文本"
+    assert ClipboardLoggerApp._format_record_type({"type": "image"}) == "图片"
+    assert ClipboardLoggerApp._format_record_type({}) == "文本"
+

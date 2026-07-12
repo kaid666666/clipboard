@@ -467,8 +467,14 @@ class ClipboardLoggerApp:
         self.tree_summary_label.pack(side="top", fill="x")
 
         # 创建Treeview和滚动条
-        self.tree = ttk.Treeview(self.tree_frame, columns=("时间", "内容"), show="tree headings", height=15)
+        self.tree = ttk.Treeview(
+            self.tree_frame,
+            columns=("类型", "时间", "内容"),
+            show="tree headings",
+            height=15,
+        )
         self.tree.heading("#0", text="预览", anchor="center")
+        self.tree.heading("类型", text="类型", anchor="center")
         self.tree.heading("时间", text="时间", anchor="center")
         self.tree.heading("内容", text="内容", anchor="center")
         self.tree.column(
@@ -477,8 +483,9 @@ class ClipboardLoggerApp:
             stretch=False,
             anchor="center",
         )
+        self.tree.column("类型", width=70, stretch=False, anchor="center")
         self.tree.column("时间", width=150, stretch=False, anchor="center")
-        self.tree.column("内容", width=450, stretch=True, anchor="center")
+        self.tree.column("内容", width=400, stretch=True, anchor="w")
         
         # 调整行高以适应图片缩略图
         self.style.configure("Treeview", rowheight=self._get_tree_rowheight())
@@ -1615,9 +1622,13 @@ class ClipboardLoggerApp:
         if record_type == "image":
             if image_exists is False:
                 return f"{prefix}[图片文件已丢失] {record.get('content', '')}"
-            return f"{prefix}【图片】"
+            return f"{prefix}点击预览图片"
 
         return f"{prefix}{self.format_content_for_display(record.get('content', ''))}"
+
+    @staticmethod
+    def _format_record_type(record):
+        return "图片" if record.get("type", "text") == "image" else "文本"
 
     def _resolve_image_path(self, filename):
         try:
@@ -1640,6 +1651,7 @@ class ClipboardLoggerApp:
         tags = ("pinned",) if record.get("pinned") else ()
         timestamp = record.get("timestamp", "")
         record_type = record.get("type", "text")
+        type_label = self._format_record_type(record)
 
         if record_type == "image":
             img_filename = record.get("content", "")
@@ -1653,13 +1665,19 @@ class ClipboardLoggerApp:
                 iid=record_id,
                 text="",
                 image=thumbnail or "",
-                values=(timestamp, display_text),
+                values=(type_label, timestamp, display_text),
                 tags=tags,
             )
             return
 
         display_text = self._format_record_display_text(record)
-        self.tree.insert("", "end", iid=record_id, values=(timestamp, display_text), tags=tags)
+        self.tree.insert(
+            "",
+            "end",
+            iid=record_id,
+            values=(type_label, timestamp, display_text),
+            tags=tags,
+        )
 
     def _update_tree_overview(self, visible_count):
         total_count = len(self.clipboard_history)
