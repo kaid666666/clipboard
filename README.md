@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB.svg)](#运行源代码文件的系统要求)
-[![Tests](https://img.shields.io/badge/tests-46%20passed-brightgreen.svg)](#技术实现)
+[![Tests](https://github.com/kaid666666/clipboard/actions/workflows/ci.yml/badge.svg)](https://github.com/kaid666666/clipboard/actions/workflows/ci.yml)
 
 一个面向 Windows 的本地剪贴板历史管理工具。使用 Python 与 Tkinter 构建，支持文本和图片记录、搜索、分类、去重、置顶、预览、导出、托盘运行及深浅主题；数据只保存在本机。
 
@@ -24,6 +24,7 @@ clipboard_logger/
 │ requirements.txt - 项目依赖文件
 │ README.md - 说明文档
 ├─ tests/ - 去重规则单元测试
+├─ .github/workflows/ci.yml - Windows 多版本自动化测试
 ├─ clipboard_images/ - 运行时生成的图片目录
 ├─ clipboard_log.json - 运行时生成的历史记录
 └─ clipboard_folders.json - 运行时生成的分类配置
