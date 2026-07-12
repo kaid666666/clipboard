@@ -206,6 +206,7 @@ class ClipboardLoggerApp:
 
         self.search_var = tk.StringVar(value="")
         self.only_pinned_var = tk.BooleanVar(value=False)
+        self.sort_var = tk.StringVar(value="置顶优先")
 
         self._drag_state = {
             "active": False,
@@ -347,6 +348,22 @@ class ClipboardLoggerApp:
             command=self.refresh_tree_view,
         )
         self.chk_only_pinned.pack(side="right")
+
+        self.sort_controls = tk.Frame(self.side_panel_inner)
+        self.sort_controls.pack(fill="x", pady=(0, 12))
+        self.sort_label = tk.Label(self.sort_controls, text="排序", anchor="w")
+        self.sort_label.pack(side="left")
+        self.sort_menu = tk.OptionMenu(
+            self.sort_controls,
+            self.sort_var,
+            "置顶优先",
+            "最新优先",
+            "最早优先",
+            command=lambda _value: self.refresh_tree_view(
+                keep_selection=True, keep_yview=False
+            ),
+        )
+        self.sort_menu.pack(side="right", fill="x", expand=True, padx=(8, 0))
 
         self.side_folders_title = tk.Label(
             self.side_panel_inner,
@@ -1022,6 +1039,7 @@ class ClipboardLoggerApp:
             self.side_panel_inner.configure(bg=theme["bg"])
             self.side_buttons_frame.configure(bg=theme["bg"])
             self.side_search_controls.configure(bg=theme["bg"])
+            self.sort_controls.configure(bg=theme["bg"])
             self.folder_buttons_frame.configure(bg=theme["bg"])
         except Exception:
             pass
@@ -1045,6 +1063,7 @@ class ClipboardLoggerApp:
             self.side_help_title,
             self.side_actions_title,
             self.selection_context_label,
+            self.sort_label,
             self.side_help_body,
         ):
             try:
@@ -1098,6 +1117,7 @@ class ClipboardLoggerApp:
             self.btn_open_log_file,
             self.btn_scroll_top,
             self.btn_scroll_bottom,
+            self.sort_menu,
         ):
             try:
                 btn.configure(
@@ -1613,6 +1633,12 @@ class ClipboardLoggerApp:
     def _iter_records_in_view_order(self):
         pinned = [r for r in self.clipboard_history if r.get("pinned")]
         others = [r for r in self.clipboard_history if not r.get("pinned")]
+        sort_mode = self.sort_var.get() if hasattr(self, "sort_var") else "置顶优先"
+        if sort_mode in {"最新优先", "最早优先"}:
+            reverse = sort_mode == "最新优先"
+            key = lambda record: str(record.get("timestamp", ""))
+            pinned = sorted(pinned, key=key, reverse=reverse)
+            others = sorted(others, key=key, reverse=reverse)
         return pinned + others
 
     def _format_record_display_text(self, record, *, image_exists=None):

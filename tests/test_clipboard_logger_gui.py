@@ -448,3 +448,32 @@ def test_selection_context_summarizes_selected_record():
     ClipboardLoggerApp._update_selection_context(app)
     assert app.selection_context_label.text == "未选择记录"
 
+
+def test_record_sorting_keeps_pinned_group_and_changes_time_order():
+    class Var:
+        def __init__(self, value):
+            self.value = value
+
+        def get(self):
+            return self.value
+
+    app = type("App", (), {})()
+    app.clipboard_history = [
+        {"id": "old", "timestamp": "2026-01-01", "pinned": False},
+        {"id": "new-pin", "timestamp": "2026-03-01", "pinned": True},
+        {"id": "new", "timestamp": "2026-04-01", "pinned": False},
+        {"id": "old-pin", "timestamp": "2026-02-01", "pinned": True},
+    ]
+
+    app.sort_var = Var("最新优先")
+    newest = ClipboardLoggerApp._iter_records_in_view_order(app)
+    assert [record["id"] for record in newest] == [
+        "new-pin", "old-pin", "new", "old"
+    ]
+
+    app.sort_var = Var("最早优先")
+    oldest = ClipboardLoggerApp._iter_records_in_view_order(app)
+    assert [record["id"] for record in oldest] == [
+        "old-pin", "new-pin", "old", "new"
+    ]
+
