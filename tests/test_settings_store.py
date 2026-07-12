@@ -20,16 +20,21 @@ def test_normalize_settings_clamps_size_and_theme():
     assert settings == {
         "theme": "light",
         "window_size": [820, 4320],
+        "tray_tip_shown": False,
     }
     assert migrated is True
 
 
 def test_normalize_settings_keeps_valid_values():
     settings, migrated = settings_store.normalize_settings(
-        {"theme": "dark", "window_size": [1200, 700]}
+        {"theme": "dark", "window_size": [1200, 700], "tray_tip_shown": True}
     )
 
-    assert settings == {"theme": "dark", "window_size": [1200, 700]}
+    assert settings == {
+        "theme": "dark",
+        "window_size": [1200, 700],
+        "tray_tip_shown": True,
+    }
     assert migrated is False
 
 
@@ -46,12 +51,13 @@ def test_save_settings_writes_normalized_json(tmp_path):
 
     settings_store.save_settings(
         path,
-        {"theme": "dark", "window_size": [1000, 600]},
+        {"theme": "dark", "window_size": [1000, 600], "tray_tip_shown": True},
     )
 
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "theme": "dark",
         "window_size": [1000, 600],
+        "tray_tip_shown": True,
     }
 
 

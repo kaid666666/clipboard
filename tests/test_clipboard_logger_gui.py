@@ -219,11 +219,37 @@ def test_save_ui_settings_persists_theme_and_window_size(tmp_path):
     app.settings_file = str(tmp_path / "settings.json")
     app.current_theme = "dark"
     app._last_window_size = (1280, 720)
+    app.ui_settings = {"tray_tip_shown": True}
 
     ClipboardLoggerApp._save_ui_settings(app)
 
     assert '"theme": "dark"' in (tmp_path / "settings.json").read_text(encoding="utf-8")
     assert '1280' in (tmp_path / "settings.json").read_text(encoding="utf-8")
+    assert '"tray_tip_shown": true' in (
+        tmp_path / "settings.json"
+    ).read_text(encoding="utf-8")
+
+
+def test_close_shows_tray_tip_only_once(monkeypatch):
+    messages = []
+    saves = []
+    app = type("App", (), {})()
+    app.root = type("Root", (), {"withdraw": lambda self: None})()
+    app.ui_settings = {"tray_tip_shown": False}
+    app._save_ui_settings = lambda: saves.append(True)
+    monkeypatch.setattr(
+        clipboard_logger_gui.messagebox,
+        "showinfo",
+        lambda *args, **kwargs: messages.append(args[1]),
+    )
+
+    ClipboardLoggerApp.on_closing(app)
+    ClipboardLoggerApp.on_closing(app)
+
+    assert app.ui_settings["tray_tip_shown"] is True
+    assert len(messages) == 1
+    assert "系统托盘" in messages[0]
+    assert len(saves) == 2
 
 
 def test_main_window_copy_uses_status_feedback_without_modal(monkeypatch):

@@ -818,8 +818,19 @@ class ClipboardLoggerApp:
             self.root.withdraw()
 
     def on_closing(self):
-        self._save_ui_settings()
         self.root.withdraw()
+        if not self.ui_settings.get("tray_tip_shown", False):
+            self.ui_settings["tray_tip_shown"] = True
+            self._save_ui_settings()
+            messagebox.showinfo(
+                "仍在后台运行",
+                "窗口已隐藏到系统托盘，剪贴板监控不会停止。\n\n"
+                "左键单击托盘图标可重新显示窗口；需要完全退出时，"
+                "请使用“程序 → 退出程序”或托盘右键菜单。",
+                parent=self.root,
+            )
+        else:
+            self._save_ui_settings()
 
     def _save_ui_settings(self):
         try:
@@ -829,6 +840,7 @@ class ClipboardLoggerApp:
                 {
                     "theme": self.current_theme,
                     "window_size": [width, height],
+                    "tray_tip_shown": self.ui_settings.get("tray_tip_shown", False),
                 },
             )
         except Exception:
@@ -1272,6 +1284,7 @@ class ClipboardLoggerApp:
 
     def _get_sidebar_help_text(self):
         return (
+            "快速开始：① 点击开始监控 ② 复制文本或图片 ③ 在列表中搜索、预览或归类\n\n"
             "- Ctrl+F：聚焦搜索；F5：刷新；Ctrl+Q：退出\n"
             "- Enter/双击：预览；Ctrl+C：复制选中\n"
             "- Ctrl+P：切换置顶；Delete：确认后删除\n"

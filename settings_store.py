@@ -11,6 +11,7 @@ import history_store
 DEFAULT_SETTINGS = {
     "theme": "light",
     "window_size": [920, 520],
+    "tray_tip_shown": False,
 }
 MIN_WINDOW_SIZE = (820, 460)
 MAX_WINDOW_SIZE = (7680, 4320)
@@ -44,6 +45,7 @@ def normalize_settings(loaded: Any) -> tuple[dict[str, Any], bool]:
     settings = {
         "theme": theme,
         "window_size": [clamped_width, clamped_height],
+        "tray_tip_shown": loaded.get("tray_tip_shown") is True,
     }
     if set(loaded) != set(settings):
         migrated = True
