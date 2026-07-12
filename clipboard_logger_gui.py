@@ -36,6 +36,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
+APP_VERSION = "6.5.0"
 
 
 def enable_windows_dpi_awareness():
@@ -1785,7 +1786,8 @@ class ClipboardLoggerApp:
     def show_about(self):
         messagebox.showinfo(
             "关于剪贴板记录器",
-            "剪贴板记录器\n\n本地优先的文本与图片剪贴板历史管理工具。\n"
+            f"剪贴板记录器 v{APP_VERSION}\n\n"
+            "本地优先的文本与图片剪贴板历史管理工具。\n"
             "开源协议：MIT License",
             parent=self.root,
         )
