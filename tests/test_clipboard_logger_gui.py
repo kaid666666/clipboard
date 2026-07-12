@@ -109,6 +109,7 @@ def test_quit_waits_until_image_ingest_finishes():
     app._event_queue = queue.Queue()
     app._quit_deadline = float("inf")
     app._try_finalize_quit = MethodType(ClipboardLoggerApp._try_finalize_quit, app)
+    app._save_ui_settings = lambda: None
     app._dedupe_all_sync = lambda *, reason: calls.append(reason)
     app.save_log = lambda *, immediate: calls.append(("save", immediate))
     app.tray_icon = None
@@ -167,6 +168,7 @@ def test_quit_timeout_forces_final_save():
     app._pending_image_ingests = deque([b"pending"])
     app._event_queue = queue.Queue()
     app._quit_deadline = 0.0
+    app._save_ui_settings = lambda: None
     app._dedupe_all_sync = lambda *, reason: calls.append(reason)
     app.save_log = lambda *, immediate: calls.append(("save", immediate))
     app.tray_icon = None
@@ -210,4 +212,149 @@ def test_gui_image_cleanup_respects_remaining_history(tmp_path):
     assert not unused.exists()
     assert str(used.resolve()) in app.thumbnail_cache
     assert str(unused.resolve()) not in app.thumbnail_cache
+
+
+def test_save_ui_settings_persists_theme_and_window_size(tmp_path):
+    app = type("App", (), {})()
+    app.settings_file = str(tmp_path / "settings.json")
+    app.current_theme = "dark"
+    app._last_window_size = (1280, 720)
+
+    ClipboardLoggerApp._save_ui_settings(app)
+
+    assert '"theme": "dark"' in (tmp_path / "settings.json").read_text(encoding="utf-8")
+    assert '1280' in (tmp_path / "settings.json").read_text(encoding="utf-8")
+
+
+def test_main_window_copy_uses_status_feedback_without_modal(monkeypatch):
+    copied = []
+    dialogs = []
+    app = type("App", (), {})()
+    app.root = object()
+    app.statusbar = type(
+        "Status",
+        (),
+        {"config": lambda self, **kwargs: copied.append(kwargs["text"])},
+    )()
+    monkeypatch.setattr(clipboard_logger_gui.pyperclip, "copy", lambda value: copied.append(value))
+    monkeypatch.setattr(
+        clipboard_logger_gui.messagebox,
+        "showinfo",
+        lambda *args, **kwargs: dialogs.append((args, kwargs)),
+    )
+
+    ClipboardLoggerApp.copy_to_clipboard(app, "content", show_message=False)
+
+    assert copied == ["content", "内容已复制到剪贴板"]
+    assert dialogs == []
+
+
+def test_right_click_only_opens_menu_and_never_deletes_directly():
+    calls = []
+    tree = type("Tree", (), {})()
+    tree.identify_row = lambda y: "record-1"
+    tree.selection_set = lambda row_id: calls.append(("select", row_id))
+    tree.focus = lambda row_id: calls.append(("focus", row_id))
+
+    app = type("App", (), {})()
+    app.tree = tree
+    app._update_pin_ui = lambda: calls.append(("update", None))
+    app._show_context_menu_now = lambda x, y: calls.append(("menu", (x, y)))
+    app._hide_context_menu = lambda: calls.append(("hide", None))
+    app._delete_record_by_id = lambda *args, **kwargs: calls.append(("delete", args))
+    event = type("Event", (), {"x_root": 10, "y_root": 20, "y": 5})()
+
+    result = ClipboardLoggerApp.show_context_menu(app, event)
+
+    assert result == "break"
+    assert not any(name == "delete" for name, _ in calls)
+    assert ("menu", (10, 20)) in calls
+
+
+def test_empty_history_shows_guidance_and_disables_clear():
+    class Widget:
+        def __init__(self):
+            self.options = {}
+            self.placed = False
+
+        def configure(self, **kwargs):
+            self.options.update(kwargs)
+
+        def place(self, **kwargs):
+            self.placed = True
+
+        def place_forget(self):
+            self.placed = False
+
+    app = type("App", (), {})()
+    app.clipboard_history = []
+    app.current_folder_id = None
+    app.tree_summary_label = Widget()
+    app.empty_state_label = Widget()
+    app.clear_button = Widget()
+    app._get_filter_query = lambda: ""
+    app.only_pinned_var = type("Var", (), {"get": lambda self: False})()
+
+    ClipboardLoggerApp._update_tree_overview(app, 0)
+
+    assert app.tree_summary_label.options["text"] == "全部：显示 0 / 共 0 条"
+    assert "开始监控" in app.empty_state_label.options["text"]
+    assert app.empty_state_label.placed is True
+    assert app.clear_button.options["state"] == clipboard_logger_gui.tk.DISABLED
+
+
+def test_record_action_buttons_are_disabled_without_selection():
+    class Button:
+        def __init__(self):
+            self.options = {}
+
+        def configure(self, **kwargs):
+            self.options.update(kwargs)
+
+    menu_states = {}
+    app = type("App", (), {})()
+    app.tree = type("Tree", (), {"selection": lambda self: ()})()
+    app.btn_preview_selected = Button()
+    app.btn_copy_selected = Button()
+    app.btn_toggle_pin = Button()
+    app.btn_delete_selected = Button()
+    app.btn_export_selected = Button()
+    app._menu_preview_index = 0
+    app._menu_copy_index = 1
+    app._menu_pin_index = 2
+    app._menu_unpin_index = 3
+    app._menu_delete_index = 4
+    app.context_menu = type(
+        "Menu",
+        (),
+        {"entryconfig": lambda self, index, **kwargs: menu_states.update({index: kwargs["state"]})},
+    )()
+
+    ClipboardLoggerApp._update_pin_ui(app)
+
+    assert app.btn_preview_selected.options["state"] == clipboard_logger_gui.tk.DISABLED
+    assert app.btn_delete_selected.options["state"] == clipboard_logger_gui.tk.DISABLED
+    assert all(state == clipboard_logger_gui.tk.DISABLED for state in menu_states.values())
+
+
+def test_folder_actions_only_enable_for_real_folder():
+    class Button:
+        def __init__(self):
+            self.state = None
+
+        def configure(self, **kwargs):
+            self.state = kwargs["state"]
+
+    app = type("App", (), {})()
+    app.btn_rename_folder = Button()
+    app.btn_delete_folder = Button()
+    app._get_selected_folder_id = lambda: None
+
+    ClipboardLoggerApp._update_folder_action_ui(app)
+    assert app.btn_rename_folder.state == clipboard_logger_gui.tk.DISABLED
+
+    app._get_selected_folder_id = lambda: "work"
+    ClipboardLoggerApp._update_folder_action_ui(app)
+    assert app.btn_rename_folder.state == clipboard_logger_gui.tk.NORMAL
+    assert app.btn_delete_folder.state == clipboard_logger_gui.tk.NORMAL
 

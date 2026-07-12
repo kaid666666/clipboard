@@ -21,6 +21,7 @@ import dedupe_rules
 import folder_store
 import history_store
 import image_store
+import settings_store
 
 logger = logging.getLogger("clipboard_logger")
 
@@ -39,8 +40,7 @@ QUIT_WAIT_TIMEOUT_SECONDS = 8.0
 class ClipboardLoggerApp:
     def __init__(self, root):
         self.root = root
-        root.title("Clipboard Logger")
-        root.geometry("920x520")
+        root.title("剪贴板记录器")
         try:
             root.minsize(820, 460)
         except Exception:
@@ -57,11 +57,25 @@ class ClipboardLoggerApp:
         self.icon_path = os.path.join(self.resource_dir, "clipboard.ico")
         self.log_file = os.path.join(self.data_dir, "clipboard_log.json")
         self.folders_file = os.path.join(self.data_dir, "clipboard_folders.json")
+        self.settings_file = os.path.join(self.data_dir, "clipboard_settings.json")
         self.error_log_path = None
         try:
             self.error_log_path = app_logging.configure_file_logging(logger, self.data_dir)
         except OSError:
             logger.exception("创建错误日志文件失败")
+
+        try:
+            self.ui_settings, settings_migrated = settings_store.load_settings(
+                self.settings_file
+            )
+            if settings_migrated:
+                settings_store.save_settings(self.settings_file, self.ui_settings)
+        except Exception:
+            logger.exception("加载界面设置失败，已使用默认设置")
+            self.ui_settings = dict(settings_store.DEFAULT_SETTINGS)
+        width, height = self.ui_settings["window_size"]
+        self._last_window_size = (width, height)
+        root.geometry(f"{width}x{height}")
 
         # 缩略图缓存字典
         self.thumbnail_cache = {}
@@ -158,7 +172,7 @@ class ClipboardLoggerApp:
                 "status_fg": "#ffffff"
             }
         }
-        self.current_theme = "light"
+        self.current_theme = self.ui_settings["theme"]
 
         self.is_monitoring = False
         self.previous_content = ""
@@ -171,8 +185,6 @@ class ClipboardLoggerApp:
         self._event_queue: "queue.Queue[dict]" = queue.Queue()
         self._save_log_after_id = None
         self._context_menu_visible = False
-        self._last_right_click = None
-        self._double_click_time_ms = self._get_system_double_click_time_ms()
         self._history_revision = 0
         self._status_suffix = ""
         self._startup_dedup_started = False
@@ -200,14 +212,34 @@ class ClipboardLoggerApp:
         self.menu_bar = tk.Menu(root)
         root.config(menu=self.menu_bar)
 
+        self.app_menu = tk.Menu(self.menu_bar, tearoff=0)
+        self.menu_bar.add_cascade(label="程序", menu=self.app_menu)
+        self.app_menu.add_command(label="打开历史日志", command=self.open_log_file)
+        self.app_menu.add_command(label="打开图片目录", command=self.open_images_dir)
+        self.app_menu.add_separator()
+        self.app_menu.add_command(
+            label="退出程序", accelerator="Ctrl+Q", command=self._request_quit
+        )
+
         # 主题菜单
+        self.theme_var = tk.StringVar(value=self.current_theme)
         self.theme_menu = tk.Menu(self.menu_bar, tearoff=0)
         self.menu_bar.add_cascade(label="主题", menu=self.theme_menu)
-        self.theme_menu.add_command(label="亮色主题", command=lambda: self.change_theme("light"))
-        self.theme_menu.add_command(label="暗色主题", command=lambda: self.change_theme("dark"))
+        self.theme_menu.add_radiobutton(
+            label="亮色主题",
+            value="light",
+            variable=self.theme_var,
+            command=lambda: self.change_theme("light"),
+        )
+        self.theme_menu.add_radiobutton(
+            label="暗色主题",
+            value="dark",
+            variable=self.theme_var,
+            command=lambda: self.change_theme("dark"),
+        )
 
         # 状态标签
-        self.status_label = tk.Label(root, text="状态: 未启动", anchor="w", padx=10)
+        self.status_label = tk.Label(root, text="监控状态：未启动", anchor="w", padx=10)
         self.status_label.pack(fill="x")
 
         # 按钮框架
@@ -216,11 +248,13 @@ class ClipboardLoggerApp:
         self.button_frame.pack(fill="x")
 
         # 开始/停止 按钮
-        self.toggle_button = tk.Button(self.button_frame, text="开始监控", command=self.toggle_monitoring)
+        self.toggle_button = tk.Button(self.button_frame, text="▶ 开始监控", command=self.toggle_monitoring)
         self.toggle_button.pack(side="left")
 
         # 清理日志 按钮
-        self.clear_button = tk.Button(self.button_frame, text="清理日志", command=self.clear_log)
+        self.clear_button = tk.Button(
+            self.button_frame, text="清空全部记录", command=self.clear_log, state=tk.DISABLED
+        )
         self.clear_button.pack(side="left", padx=5)
 
         # 主区域：左侧列表 + 右侧说明/功能面板
@@ -258,18 +292,15 @@ class ClipboardLoggerApp:
 
         self.side_search_entry = tk.Entry(self.side_panel_inner, textvariable=self.search_var)
         self.side_search_entry.pack(fill="x", pady=(6, 6))
-        self.search_var.trace_add("write", lambda *_: self._schedule_refresh_tree())
-        self.root.bind_all(
-            "<Control-f>",
-            lambda e: (self.side_search_entry.focus_set() or self.side_search_entry.select_range(0, tk.END) or "break"),
-            add="+",
-        )
-
+        self.search_var.trace_add("write", self._on_search_changed)
         self.side_search_controls = tk.Frame(self.side_panel_inner)
         self.side_search_controls.pack(fill="x", pady=(0, 12))
 
         self.btn_clear_search = tk.Button(
-            self.side_search_controls, text="清空搜索", command=self.clear_search
+            self.side_search_controls,
+            text="清空搜索",
+            command=self.clear_search,
+            state=tk.DISABLED,
         )
         self.btn_clear_search.pack(side="left")
 
@@ -390,6 +421,15 @@ class ClipboardLoggerApp:
         ):
             btn.pack(fill="x", pady=2)
         
+        self.tree_summary_label = tk.Label(
+            self.tree_frame,
+            text="共 0 条",
+            anchor="w",
+            padx=6,
+            pady=3,
+        )
+        self.tree_summary_label.pack(side="top", fill="x")
+
         # 创建Treeview和滚动条
         self.tree = ttk.Treeview(self.tree_frame, columns=("时间", "内容"), show="tree headings", height=15)
         self.tree.heading("#0", text="预览", anchor="center")
@@ -430,6 +470,13 @@ class ClipboardLoggerApp:
 
         # 放置Treeview
         self.tree.pack(side="left", fill="both", expand=True)
+        self.empty_state_label = tk.Label(
+            self.tree_frame,
+            text="",
+            justify="center",
+            padx=20,
+            pady=12,
+        )
         
         # 绑定右键菜单
         self.tree.bind("<Button-3>", self.show_context_menu)
@@ -452,13 +499,25 @@ class ClipboardLoggerApp:
         
         # 创建右键菜单
         self.context_menu = tk.Menu(root, tearoff=0)
-        self.context_menu.add_command(label="预览", command=self.preview_selected)
-        self.context_menu.add_command(label="复制", command=self.copy_selected)
-        self.context_menu.add_command(label="置顶", command=self.pin_selected)
+        self.context_menu.add_command(
+            label="预览", accelerator="Enter", command=self.preview_selected
+        )
+        self._menu_preview_index = self.context_menu.index("end")
+        self.context_menu.add_command(
+            label="复制", accelerator="Ctrl+C", command=self.copy_selected
+        )
+        self._menu_copy_index = self.context_menu.index("end")
+        self.context_menu.add_command(
+            label="置顶", accelerator="Ctrl+P", command=self.pin_selected
+        )
         self._menu_pin_index = self.context_menu.index("end")
         self.context_menu.add_command(label="取消置顶", command=self.unpin_selected)
         self._menu_unpin_index = self.context_menu.index("end")
-        self.context_menu.add_command(label="删除", command=self.delete_selected)
+        self.context_menu.add_command(
+            label="删除", accelerator="Delete", command=self.delete_selected
+        )
+        self._menu_delete_index = self.context_menu.index("end")
+        self._bind_keyboard_shortcuts()
 
         # 状态栏
         self.statusbar = tk.Label(root, text="就绪", bd=1, relief=tk.SUNKEN, anchor="w")
@@ -580,7 +639,7 @@ class ClipboardLoggerApp:
                 elif event_type == "monitor_error":
                     message = event.get("message", "剪贴板访问失败。")
                     self.stop_monitoring()
-                    self.status_label.config(text="状态: 剪贴板访问错误，请重试")
+                    self.status_label.config(text="监控状态：剪贴板访问错误，请重试")
                     messagebox.showerror("错误", message, parent=self.root)
 
                 elif event_type == "tray_show":
@@ -644,6 +703,7 @@ class ClipboardLoggerApp:
             self._set_status_suffix("后台任务超时，正在安全退出…")
 
         try:
+            self._save_ui_settings()
             self._dedupe_all_sync(reason="退出自检")
             self.save_log(immediate=True)
         except Exception:
@@ -722,11 +782,30 @@ class ClipboardLoggerApp:
             self.root.withdraw()
 
     def on_closing(self):
+        self._save_ui_settings()
         self.root.withdraw()
 
+    def _save_ui_settings(self):
+        try:
+            width, height = self._last_window_size
+            settings_store.save_settings(
+                self.settings_file,
+                {
+                    "theme": self.current_theme,
+                    "window_size": [width, height],
+                },
+            )
+        except Exception:
+            logger.exception("保存界面设置失败")
+
     def change_theme(self, theme_name):
+        if theme_name not in self.themes:
+            return
         self.current_theme = theme_name
+        if hasattr(self, "theme_var"):
+            self.theme_var.set(theme_name)
         self.apply_theme()
+        self._save_ui_settings()
 
     def _determine_ui_density(self):
         """非最大化：紧凑；最大化：正常。"""
@@ -748,6 +827,12 @@ class ClipboardLoggerApp:
         return max(20, thumb_h + int(preset.get("tree_row_pad", 6)))
 
     def _on_root_configure_density(self, event=None):
+        if event is not None and event.widget == self.root:
+            try:
+                if self.root.state() == "normal" and event.width >= 820 and event.height >= 460:
+                    self._last_window_size = (int(event.width), int(event.height))
+            except Exception:
+                pass
         if getattr(self, "_density_after_id", None):
             try:
                 self.root.after_cancel(self._density_after_id)
@@ -858,6 +943,8 @@ class ClipboardLoggerApp:
         try:
             self.tree_frame.configure(bg=theme["bg"])
             self.scroll_frame.configure(bg=theme["bg"])
+            self.tree_summary_label.configure(bg=theme["status_bg"], fg=theme["status_fg"])
+            self.empty_state_label.configure(bg=theme["bg"], fg=theme["fg"])
         except Exception:
             pass
         try:
@@ -1001,8 +1088,8 @@ class ClipboardLoggerApp:
         self.previous_content = None
         self.previous_image_hash = None
         self.is_monitoring = True
-        self.toggle_button.config(text="停止监控")
-        self.status_label.config(text="状态: 正在监控")
+        self.toggle_button.config(text="■ 停止监控")
+        self.status_label.config(text="监控状态：正在监控")
         self.monitoring_thread = threading.Thread(target=self._monitor_clipboard, daemon=True)
         self.monitoring_thread.start()
         self._start_background_full_dedup(reason="开始监控自检")
@@ -1011,8 +1098,8 @@ class ClipboardLoggerApp:
         if not self.is_monitoring:
             return
         self.is_monitoring = False
-        self.toggle_button.config(text="开始监控")
-        self.status_label.config(text="状态: 已停止")
+        self.toggle_button.config(text="▶ 开始监控")
+        self.status_label.config(text="监控状态：已停止")
         if not self._quit_requested:
             self._start_background_full_dedup(reason="停止监控自检")
 
@@ -1135,10 +1222,10 @@ class ClipboardLoggerApp:
 
     def _get_sidebar_help_text(self):
         return (
-            "- Ctrl+F：聚焦搜索框（输入关键字过滤）\n"
-            "- 左键双击条目：预览（文本/图片）\n"
-            "- 右键：菜单（预览/复制/置顶/删除）\n"
-            "- 右键在同一条目连击两次：直接删除（无确认）\n"
+            "- Ctrl+F：聚焦搜索；F5：刷新；Ctrl+Q：退出\n"
+            "- Enter/双击：预览；Ctrl+C：复制选中\n"
+            "- Ctrl+P：切换置顶；Delete：确认后删除\n"
+            "- 右键：打开安全操作菜单\n"
             "- 置顶：置顶内容会显示在最上方\n"
             "- 拖动条目到右侧文件夹：完成归类\n"
             "- 托盘：左键图标切换显示/隐藏，右键可退出\n"
@@ -1244,6 +1331,7 @@ class ClipboardLoggerApp:
             self.folder_listbox.activate(index)
         except Exception:
             pass
+        self._update_folder_action_ui()
 
     def _get_selected_folder_list_index(self):
         try:
@@ -1260,12 +1348,20 @@ class ClipboardLoggerApp:
             return self._folder_list_ids[index]
         return None
 
+    def _update_folder_action_ui(self):
+        folder_id = self._get_selected_folder_id()
+        state = (
+            tk.NORMAL
+            if folder_id not in (None, UNCATEGORIZED_FOLDER_ID)
+            else tk.DISABLED
+        )
+        self.btn_rename_folder.configure(state=state)
+        self.btn_delete_folder.configure(state=state)
+
     def on_folder_select(self, event=None):
         folder_id = self._get_selected_folder_id()
-        if folder_id is None:
-            self.current_folder_id = None
-        else:
-            self.current_folder_id = folder_id
+        self.current_folder_id = folder_id
+        self._update_folder_action_ui()
         self.refresh_tree_view(keep_selection=False, keep_yview=False)
         self._update_pin_ui()
 
@@ -1344,9 +1440,58 @@ class ClipboardLoggerApp:
         self.refresh_folder_list(keep_selection=False)
         self.refresh_tree_view(keep_selection=False, keep_yview=False)
 
+    def _on_search_changed(self, *_args):
+        state = tk.NORMAL if self.search_var.get() else tk.DISABLED
+        try:
+            self.btn_clear_search.configure(state=state)
+        except Exception:
+            pass
+        self._schedule_refresh_tree()
+
+    def _focus_search(self, event=None):
+        self.side_search_entry.focus_set()
+        self.side_search_entry.select_range(0, tk.END)
+        return "break"
+
+    def _focused_widget_accepts_text(self):
+        widget = self.root.focus_get()
+        return isinstance(widget, (tk.Entry, tk.Text, ttk.Entry))
+
+    def _run_record_shortcut(self, callback, event=None, *, tree_only=False):
+        if self._focused_widget_accepts_text():
+            return None
+        if tree_only and self.root.focus_get() != self.tree:
+            return None
+        callback()
+        return "break"
+
+    def _bind_keyboard_shortcuts(self):
+        bindings = {
+            "<Control-f>": self._focus_search,
+            "<Control-c>": lambda event: self._run_record_shortcut(
+                self.copy_selected, event
+            ),
+            "<Control-e>": lambda event: self._run_record_shortcut(
+                self.export_selected_record, event
+            ),
+            "<Control-p>": lambda event: self._run_record_shortcut(
+                self.toggle_pin_selected, event
+            ),
+            "<Return>": lambda event: self._run_record_shortcut(
+                self.preview_selected, event, tree_only=True
+            ),
+            "<Delete>": lambda event: self._run_record_shortcut(
+                self.delete_selected, event, tree_only=True
+            ),
+            "<F5>": lambda event: (self.refresh_tree_view() or "break"),
+            "<Control-q>": lambda event: (self._request_quit() or "break"),
+        }
+        for sequence, callback in bindings.items():
+            self.root.bind_all(sequence, callback, add="+")
+
     def clear_search(self):
         self.search_var.set("")
-        self.refresh_tree_view()
+        self.side_search_entry.focus_set()
 
     def _schedule_refresh_tree(self):
         if self._refresh_tree_after_id is not None:
@@ -1453,6 +1598,33 @@ class ClipboardLoggerApp:
         display_text = self._format_record_display_text(record)
         self.tree.insert("", "end", iid=record_id, values=(timestamp, display_text), tags=tags)
 
+    def _update_tree_overview(self, visible_count):
+        total_count = len(self.clipboard_history)
+        if self.current_folder_id == UNCATEGORIZED_FOLDER_ID:
+            scope = "未分类"
+        elif self.current_folder_id:
+            scope = self.get_folder_name(self.current_folder_id) or "当前文件夹"
+        else:
+            scope = "全部"
+        self.tree_summary_label.configure(
+            text=f"{scope}：显示 {visible_count} / 共 {total_count} 条"
+        )
+        self.clear_button.configure(
+            state=(tk.NORMAL if total_count else tk.DISABLED)
+        )
+
+        if visible_count:
+            self.empty_state_label.place_forget()
+            return
+        if not total_count:
+            message = "暂无剪贴板记录\n点击“开始监控”后复制文本或图片即可记录"
+        elif self._get_filter_query() or self.only_pinned_var.get() or self.current_folder_id is not None:
+            message = "当前筛选条件下没有记录\n可清空搜索、关闭“仅置顶”或切换文件夹"
+        else:
+            message = "暂无可显示的记录"
+        self.empty_state_label.configure(text=message)
+        self.empty_state_label.place(relx=0.5, rely=0.5, anchor="center")
+
     def refresh_tree_view(self, keep_selection=True, keep_yview=True):
         if self._refresh_tree_after_id is not None:
             try:
@@ -1485,9 +1657,13 @@ class ClipboardLoggerApp:
                     pass
 
         query = self._get_filter_query()
-        for record in self._iter_records_in_view_order():
-            if self._is_record_visible(record, query=query):
-                self._insert_record_row(record)
+        visible_records = [
+            record
+            for record in self._iter_records_in_view_order()
+            if self._is_record_visible(record, query=query)
+        ]
+        for record in visible_records:
+            self._insert_record_row(record)
 
         existing_selected = [rid for rid in selected_ids if self.tree.exists(rid)]
         if existing_selected:
@@ -1504,6 +1680,7 @@ class ClipboardLoggerApp:
             except Exception:
                 pass
 
+        self._update_tree_overview(len(visible_records))
         self._update_pin_ui()
 
     def _set_record_pinned(self, record_id, pinned):
@@ -1552,17 +1729,32 @@ class ClipboardLoggerApp:
         except Exception:
             selected_item = ()
 
+        action_buttons = (
+            self.btn_preview_selected,
+            self.btn_copy_selected,
+            self.btn_toggle_pin,
+            self.btn_delete_selected,
+            self.btn_export_selected,
+        )
         if not selected_item:
-            try:
-                self.btn_toggle_pin.configure(text="置顶选中", state=tk.DISABLED)
-            except Exception:
-                pass
-            try:
-                self.context_menu.entryconfig(self._menu_pin_index, state=tk.DISABLED)
-                self.context_menu.entryconfig(self._menu_unpin_index, state=tk.DISABLED)
-            except Exception:
-                pass
+            for button in action_buttons:
+                button.configure(state=tk.DISABLED)
+            self.btn_toggle_pin.configure(text="置顶选中")
+            for index in (
+                self._menu_preview_index,
+                self._menu_copy_index,
+                self._menu_pin_index,
+                self._menu_unpin_index,
+                self._menu_delete_index,
+            ):
+                self.context_menu.entryconfig(index, state=tk.DISABLED)
             return
+
+        for button in action_buttons:
+            button.configure(state=tk.NORMAL)
+        self.context_menu.entryconfig(self._menu_preview_index, state=tk.NORMAL)
+        self.context_menu.entryconfig(self._menu_copy_index, state=tk.NORMAL)
+        self.context_menu.entryconfig(self._menu_delete_index, state=tk.NORMAL)
 
         record = self.get_record_by_id(selected_item[0])
         pinned = bool(record.get("pinned")) if record else False
@@ -1813,17 +2005,6 @@ class ClipboardLoggerApp:
         except Exception as e:
             messagebox.showerror("错误", f"导出文本失败：{e}", parent=self.root)
 
-    def _get_system_double_click_time_ms(self):
-        """获取系统双击间隔（毫秒），用于兼容鼠标双击判定。"""
-        if os.name == "nt":
-            try:
-                import ctypes
-
-                return int(ctypes.windll.user32.GetDoubleClickTime())
-            except Exception:
-                pass
-        return 500
-
     def _hide_context_menu(self, event=None):
         if not self._context_menu_visible:
             return
@@ -1839,22 +2020,8 @@ class ClipboardLoggerApp:
             self._hide_context_menu()
             return "break"
 
-        now_ms = int(time.monotonic() * 1000)
-        if (
-            self._last_right_click
-            and self._last_right_click[1] == row_id
-            and (now_ms - self._last_right_click[0]) <= int(self._double_click_time_ms)
-        ):
-            self._last_right_click = None
-            self._hide_context_menu()
-            self.tree.selection_set(row_id)
-            self.tree.focus(row_id)
-            self._delete_record_by_id(row_id, confirm=False)
-            return "break"
-
         self.tree.selection_set(row_id)
         self.tree.focus(row_id)
-        self._last_right_click = (now_ms, row_id)
         self._update_pin_ui()
         self._show_context_menu_now(event.x_root, event.y_root)
         return "break"
@@ -1865,7 +2032,7 @@ class ClipboardLoggerApp:
         except Exception:
             pass
 
-        # 稍微偏移，避免菜单遮挡首次点击点（便于“右键连击两次删除”）
+        # 稍微偏移，避免菜单遮挡点击位置。
         try:
             self.context_menu.post(int(x_root) + 2, int(y_root) + 2)
             self._context_menu_visible = True
@@ -2105,11 +2272,11 @@ class ClipboardLoggerApp:
         if record['type'] == 'image':
             img_path = self._resolve_image_path(record['content'])
             if img_path:
-                self.copy_image_to_clipboard(img_path)
+                self.copy_image_to_clipboard(img_path, show_message=False)
         else:
-            self.copy_to_clipboard(record['content'])
+            self.copy_to_clipboard(record['content'], show_message=False)
     
-    def copy_image_to_clipboard(self, img_path, window=None):
+    def copy_image_to_clipboard(self, img_path, window=None, show_message=True):
         """复制图片到剪贴板"""
         if not os.path.exists(img_path):
             messagebox.showerror("错误", "图片文件未找到", parent=window or self.root)
@@ -2141,26 +2308,28 @@ class ClipboardLoggerApp:
                         except Exception:
                             pass
                 
-                # 显示成功消息
-                if window:
-                    messagebox.showinfo("成功", "图片已复制到剪贴板", parent=window)
-                else:
-                    messagebox.showinfo("成功", "图片已复制到剪贴板", parent=self.root)
+                if show_message:
+                    messagebox.showinfo(
+                        "成功",
+                        "图片已复制到剪贴板",
+                        parent=window or self.root,
+                    )
                 self.statusbar.config(text="图片已复制到剪贴板")
             else:
                 messagebox.showerror("错误", "复制图片需要win32clipboard模块", parent=window or self.root)
         except Exception as e:
             messagebox.showerror("错误", f"复制图片失败: {e}", parent=window or self.root)
 
-    def copy_to_clipboard(self, content, window=None):
+    def copy_to_clipboard(self, content, window=None, show_message=True):
         """复制文本内容到剪贴板"""
         pyperclip.copy(content)
         self.statusbar.config(text="内容已复制到剪贴板")
-        if window:
-            # 使用parent参数确保对话框继承窗口图标
-            messagebox.showinfo("成功", "内容已复制到剪贴板", parent=window)
-        else:
-            messagebox.showinfo("成功", "内容已复制到剪贴板", parent=self.root)
+        if show_message:
+            messagebox.showinfo(
+                "成功",
+                "内容已复制到剪贴板",
+                parent=window or self.root,
+            )
     
     def get_record_by_id(self, record_id):
         for record in self.clipboard_history:
