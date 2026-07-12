@@ -1,6 +1,7 @@
 # 日志文件
 clipboard_log.txt
 clipboard_log.json
+clipboard_logger_errors.log*
 
 # 配置文件
 config.json

@@ -107,6 +107,7 @@ def test_quit_waits_until_image_ingest_finishes():
     app._image_ingest_active = True
     app._pending_image_ingests = deque()
     app._event_queue = queue.Queue()
+    app._quit_deadline = float("inf")
     app._try_finalize_quit = MethodType(ClipboardLoggerApp._try_finalize_quit, app)
     app._dedupe_all_sync = lambda *, reason: calls.append(reason)
     app.save_log = lambda *, immediate: calls.append(("save", immediate))
@@ -150,4 +151,63 @@ def test_full_dedup_jobs_are_tagged_with_increasing_generation(monkeypatch, tmp_
     apply_events = [event for event in events if event["type"] == "full_dedup_apply"]
     assert [event["generation"] for event in apply_events] == [1, 2]
     assert app._full_dedup_generation == 2
+
+
+def test_quit_timeout_forces_final_save():
+    scheduled = []
+    calls = []
+    root = type("Root", (), {})()
+    root.after = lambda delay, callback: scheduled.append((delay, callback))
+    root.quit = lambda: calls.append("quit")
+
+    app = type("App", (), {})()
+    app.root = root
+    app.monitoring_thread = None
+    app._image_ingest_active = True
+    app._pending_image_ingests = deque([b"pending"])
+    app._event_queue = queue.Queue()
+    app._quit_deadline = 0.0
+    app._dedupe_all_sync = lambda *, reason: calls.append(reason)
+    app.save_log = lambda *, immediate: calls.append(("save", immediate))
+    app.tray_icon = None
+    app._set_status_suffix = lambda text: calls.append(text)
+
+    ClipboardLoggerApp._try_finalize_quit(app)
+
+    assert scheduled == []
+    assert calls == [
+        "后台任务超时，正在安全退出…",
+        "退出自检",
+        ("save", True),
+        "quit",
+    ]
+
+
+def test_gui_image_cleanup_respects_remaining_history(tmp_path):
+    images = tmp_path / "images"
+    images.mkdir()
+    used = images / "used.png"
+    unused = images / "unused.png"
+    used.write_bytes(b"used")
+    unused.write_bytes(b"unused")
+
+    app = type("App", (), {})()
+    app.images_dir = str(images)
+    app.clipboard_history = [
+        {"type": "image", "content": "used.png"},
+    ]
+    app.thumbnail_cache = {
+        str(used.resolve()): object(),
+        str(unused.resolve()): object(),
+    }
+
+    ClipboardLoggerApp._cleanup_removed_image_files(
+        app,
+        ["used.png", "unused.png"],
+    )
+
+    assert used.exists()
+    assert not unused.exists()
+    assert str(used.resolve()) in app.thumbnail_cache
+    assert str(unused.resolve()) not in app.thumbnail_cache
 

@@ -11,16 +11,18 @@ import subprocess
 from datetime import datetime
 import pystray
 from PIL import Image, ImageDraw, ImageTk
-import json
 import uuid
 import hashlib
 import sys
 import queue
 
+import app_logging
 import dedupe_rules
+import folder_store
 import history_store
+import image_store
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("clipboard_logger")
 
 # 导入处理剪贴板图片所需的模块
 try:
@@ -32,6 +34,7 @@ except ImportError:
     print("警告: win32clipboard 模块未安装，图片剪贴板功能可能受限")
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
+QUIT_WAIT_TIMEOUT_SECONDS = 8.0
 
 class ClipboardLoggerApp:
     def __init__(self, root):
@@ -54,6 +57,11 @@ class ClipboardLoggerApp:
         self.icon_path = os.path.join(self.resource_dir, "clipboard.ico")
         self.log_file = os.path.join(self.data_dir, "clipboard_log.json")
         self.folders_file = os.path.join(self.data_dir, "clipboard_folders.json")
+        self.error_log_path = None
+        try:
+            self.error_log_path = app_logging.configure_file_logging(logger, self.data_dir)
+        except OSError:
+            logger.exception("创建错误日志文件失败")
 
         # 缩略图缓存字典
         self.thumbnail_cache = {}
@@ -172,6 +180,7 @@ class ClipboardLoggerApp:
         self._image_ingest_active = False
         self._full_dedup_generation = 0
         self._quit_requested = False
+        self._quit_deadline = None
 
         self.search_var = tk.StringVar(value="")
         self.only_pinned_var = tk.BooleanVar(value=False)
@@ -613,20 +622,26 @@ class ClipboardLoggerApp:
         if self._quit_requested:
             return
         self._quit_requested = True
+        self._quit_deadline = time.monotonic() + QUIT_WAIT_TIMEOUT_SECONDS
         self.stop_monitoring()
         self._set_status_suffix("正在完成待处理图片…")
         self.root.after(100, self._try_finalize_quit)
 
     def _try_finalize_quit(self):
         monitor_alive = bool(self.monitoring_thread and self.monitoring_thread.is_alive())
-        if (
+        busy = (
             monitor_alive
             or self._image_ingest_active
             or self._pending_image_ingests
             or not self._event_queue.empty()
-        ):
+        )
+        deadline = getattr(self, "_quit_deadline", 0.0) or 0.0
+        if busy and time.monotonic() < deadline:
             self.root.after(100, self._try_finalize_quit)
             return
+        if busy:
+            logger.warning("后台任务未在 %.1f 秒内结束，执行退出兜底", QUIT_WAIT_TIMEOUT_SECONDS)
+            self._set_status_suffix("后台任务超时，正在安全退出…")
 
         try:
             self._dedupe_all_sync(reason="退出自检")
@@ -1143,53 +1158,23 @@ class ClipboardLoggerApp:
         return
 
     def load_folders(self):
-        """加载文件夹列表（独立文件，避免修改历史日志结构）。"""
+        """加载并迁移文件夹配置。"""
         try:
-            folders = []
-            if os.path.exists(self.folders_file):
-                with open(self.folders_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-
-                if isinstance(loaded, list):
-                    if loaded and isinstance(loaded[0], str):
-                        # 兼容：旧格式可能是 ["工作","临时"]
-                        for name in loaded:
-                            name = str(name).strip()
-                            if name:
-                                folders.append({"id": str(uuid.uuid4()), "name": name})
-                    else:
-                        for item in loaded:
-                            if not isinstance(item, dict):
-                                continue
-                            folder_id = str(item.get("id") or "").strip()
-                            name = str(item.get("name") or "").strip()
-                            if not folder_id:
-                                folder_id = str(uuid.uuid4())
-                            if not name:
-                                name = "未命名"
-                            folders.append({"id": folder_id, "name": name})
-
-            # 去重（按 id）
-            seen = set()
-            deduped = []
-            for folder in folders:
-                folder_id = folder.get("id")
-                if not folder_id or folder_id in seen:
-                    continue
-                seen.add(folder_id)
-                deduped.append(folder)
-
-            self.folders = deduped
-            if not self.folders:
-                self.folders = [{"id": str(uuid.uuid4()), "name": "默认"}]
+            self.folders, migrated = folder_store.load_folders(
+                self.folders_file,
+                uuid_fn=lambda: str(uuid.uuid4()),
+            )
+            if migrated:
                 self.save_folders()
         except Exception:
             logger.exception("加载文件夹失败，已回退到默认文件夹")
-            self.folders = [{"id": str(uuid.uuid4()), "name": "默认"}]
+            self.folders = folder_store.default_folders(
+                uuid_fn=lambda: str(uuid.uuid4()),
+            )
 
     def save_folders(self):
         try:
-            history_store.save_json_atomic(self.folders_file, self.folders)
+            folder_store.save_folders(self.folders_file, self.folders)
         except Exception as e:
             logger.exception("保存文件夹失败")
             messagebox.showerror("错误", f"保存文件夹失败: {e}", parent=self.root)
@@ -1426,6 +1411,13 @@ class ClipboardLoggerApp:
 
         return f"{prefix}{self.format_content_for_display(record.get('content', ''))}"
 
+    def _resolve_image_path(self, filename):
+        try:
+            return str(image_store.resolve_image_path(self.images_dir, filename))
+        except ValueError:
+            logger.warning("拒绝访问不安全的图片路径: %s", filename)
+            return None
+
     def _insert_record_row(self, record):
         if not record:
             return
@@ -1443,8 +1435,8 @@ class ClipboardLoggerApp:
 
         if record_type == "image":
             img_filename = record.get("content", "")
-            img_path = os.path.join(self.images_dir, img_filename)
-            img_exists = os.path.exists(img_path)
+            img_path = self._resolve_image_path(img_filename)
+            img_exists = bool(img_path and os.path.exists(img_path))
             display_text = self._format_record_display_text(record, image_exists=img_exists)
             thumbnail = self.create_thumbnail(img_path) if img_exists else None
             self.tree.insert(
@@ -1778,8 +1770,8 @@ class ClipboardLoggerApp:
             return
 
         if record.get("type") == "image":
-            src_path = os.path.join(self.images_dir, record.get("content", ""))
-            if not os.path.exists(src_path):
+            src_path = self._resolve_image_path(record.get("content", ""))
+            if not src_path or not os.path.exists(src_path):
                 messagebox.showerror("错误", f"图片文件未找到：{src_path}", parent=self.root)
                 return
 
@@ -1895,17 +1887,14 @@ class ClipboardLoggerApp:
         if confirm and not messagebox.askyesno("确认", "确定要删除选中的记录吗？", parent=self.root):
             return
 
-        if record_to_delete.get("type") == "image":
-            img_path = os.path.join(self.images_dir, record_to_delete.get("content", ""))
-            try:
-                if os.path.exists(img_path):
-                    os.remove(img_path)
-                if img_path in self.thumbnail_cache:
-                    del self.thumbnail_cache[img_path]
-            except Exception as e:
-                print(f"删除图片文件失败: {e}")
-
+        image_filename = (
+            record_to_delete.get("content")
+            if record_to_delete.get("type") == "image"
+            else None
+        )
         self.delete_record(record_id)
+        if image_filename:
+            self._cleanup_removed_image_files([image_filename])
         try:
             self.tree.delete(record_id)
         except Exception:
@@ -1942,9 +1931,9 @@ class ClipboardLoggerApp:
     def preview_image(self, record):
         """预览图片记录"""
         img_filename = record['content']
-        img_path = os.path.join(self.images_dir, img_filename)
+        img_path = self._resolve_image_path(img_filename)
         
-        if not os.path.exists(img_path):
+        if not img_path or not os.path.exists(img_path):
             messagebox.showerror("错误", f"图片文件未找到: {img_path}", parent=self.root)
             return
             
@@ -2114,8 +2103,9 @@ class ClipboardLoggerApp:
             
         # 根据记录类型执行不同的复制操作
         if record['type'] == 'image':
-            img_path = os.path.join(self.images_dir, record['content'])
-            self.copy_image_to_clipboard(img_path)
+            img_path = self._resolve_image_path(record['content'])
+            if img_path:
+                self.copy_image_to_clipboard(img_path)
         else:
             self.copy_to_clipboard(record['content'])
     
@@ -2234,20 +2224,14 @@ class ClipboardLoggerApp:
     def clear_log(self):
         if messagebox.askyesno("确认", "确定要清空所有记录吗？\n这将删除所有文本记录和图片文件。", parent=self.root):
             try:
-                # 删除所有图片文件
-                for record in self.clipboard_history:
-                    if record.get('type') == 'image':
-                        img_path = os.path.join(self.images_dir, record['content'])
-                        try:
-                            if os.path.exists(img_path):
-                                os.remove(img_path)
-                        except OSError:
-                            logger.exception("清理图片文件失败: %s", img_path)
-                
-                # 清空缓存
-                self.thumbnail_cache = {}
-                
+                image_filenames = [
+                    record.get("content")
+                    for record in self.clipboard_history
+                    if record.get("type") == "image" and record.get("content")
+                ]
                 self.clipboard_history = []
+                self._cleanup_removed_image_files(image_filenames)
+                self.thumbnail_cache = {}
                 self.tree.delete(*self.tree.get_children())
                 self._update_pin_ui()
                 self.refresh_folder_list(keep_selection=False)
@@ -2291,7 +2275,12 @@ class ClipboardLoggerApp:
             rid = rec.get("id")
             fname = rec.get("content")
             if rid and fname:
-                missing_hash_items.append((rid, os.path.join(images_dir, fname)))
+                try:
+                    path = image_store.resolve_image_path(images_dir, fname)
+                except ValueError:
+                    logger.warning("跳过不安全的历史图片路径: %s", fname)
+                    continue
+                missing_hash_items.append((rid, str(path)))
 
         def worker():
             self._enqueue_event("image_ingest_progress", suffix="图片处理中…")
@@ -2356,6 +2345,19 @@ class ClipboardLoggerApp:
 
         self._upsert_image_by_hash(incoming_hash, png_bytes)
 
+    def _cleanup_removed_image_files(self, filenames):
+        used_filenames = {
+            str(record.get("content"))
+            for record in self.clipboard_history
+            if record.get("type") == "image" and record.get("content")
+        }
+        for path in image_store.remove_unused_images(
+            self.images_dir,
+            filenames,
+            used_filenames=used_filenames,
+        ):
+            self.thumbnail_cache.pop(str(path), None)
+
     def _upsert_image_by_hash(self, incoming_hash: str, png_bytes: bytes):
         if not incoming_hash:
             return
@@ -2371,7 +2373,7 @@ class ClipboardLoggerApp:
 
         created_filename = result.created_image_filename
         if created_filename:
-            img_path = os.path.join(self.images_dir, created_filename)
+            img_path = self._resolve_image_path(created_filename)
             try:
                 with open(img_path, "wb") as f:
                     f.write(png_bytes or b"")
@@ -2382,24 +2384,7 @@ class ClipboardLoggerApp:
                 return
 
         self.clipboard_history = result.history
-
-        used_filenames = set()
-        for rec in self.clipboard_history:
-            if rec.get("type") == "image":
-                fname = rec.get("content")
-                if fname:
-                    used_filenames.add(str(fname))
-
-        for fname in result.removed_image_filenames:
-            if not fname or fname in used_filenames:
-                continue
-            path = os.path.join(self.images_dir, fname)
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                logger.exception("删除重复图片文件失败: %s", path)
-            self.thumbnail_cache.pop(path, None)
+        self._cleanup_removed_image_files(result.removed_image_filenames)
 
         self.refresh_folder_list(keep_selection=True)
         self.refresh_tree_view(keep_selection=False, keep_yview=True)
@@ -2431,7 +2416,12 @@ class ClipboardLoggerApp:
                     rid = rec.get("id")
                     fname = rec.get("content")
                     if rid and fname:
-                        image_items.append((rid, os.path.join(images_dir, fname)))
+                        try:
+                            path = image_store.resolve_image_path(images_dir, fname)
+                        except ValueError:
+                            logger.warning("跳过不安全的历史图片路径: %s", fname)
+                            continue
+                        image_items.append((rid, str(path)))
 
                 total = len(image_items)
                 last_report = 0.0
@@ -2502,24 +2492,7 @@ class ClipboardLoggerApp:
             return
 
         self.clipboard_history = [dict(r) for r in new_history if isinstance(r, dict)]
-
-        still_used_files = set()
-        for rec in self.clipboard_history:
-            if rec.get("type") == "image":
-                fname = rec.get("content")
-                if fname:
-                    still_used_files.add(str(fname))
-
-        for fname in removed_image_files:
-            if not fname or fname in still_used_files:
-                continue
-            path = os.path.join(self.images_dir, str(fname))
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                logger.exception("删除重复图片文件失败: %s", path)
-            self.thumbnail_cache.pop(path, None)
+        self._cleanup_removed_image_files(removed_image_files)
 
         self.refresh_tree_view(keep_selection=False, keep_yview=True)
         self.refresh_folder_list(keep_selection=True)
@@ -2539,8 +2512,8 @@ class ClipboardLoggerApp:
             fname = rec.get("content")
             if not fname:
                 continue
-            path = os.path.join(self.images_dir, fname)
-            if not os.path.exists(path):
+            path = self._resolve_image_path(fname)
+            if not path or not os.path.exists(path):
                 continue
             hsh = self._compute_image_hash_from_file(path)
             if hsh:
@@ -2548,24 +2521,7 @@ class ClipboardLoggerApp:
 
         deduped = dedupe_rules.dedupe_all(self.clipboard_history)
         self.clipboard_history = deduped.history
-
-        still_used_files = set()
-        for rec in self.clipboard_history:
-            if rec.get("type") == "image":
-                fname = rec.get("content")
-                if fname:
-                    still_used_files.add(str(fname))
-
-        for fname in deduped.removed_image_filenames:
-            if not fname or fname in still_used_files:
-                continue
-            path = os.path.join(self.images_dir, fname)
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                logger.exception("删除重复图片文件失败: %s", path)
-            self.thumbnail_cache.pop(path, None)
+        self._cleanup_removed_image_files(deduped.removed_image_filenames)
 
         self._bump_history_revision()
         self._set_status_suffix("")
