@@ -477,3 +477,11 @@ def test_record_sorting_keeps_pinned_group_and_changes_time_order():
         "old-pin", "new-pin", "old", "new"
     ]
 
+
+def test_shortcuts_help_lists_primary_keyboard_actions():
+    text = ClipboardLoggerApp._get_shortcuts_text()
+
+    for shortcut in ("Ctrl+F", "Enter", "Ctrl+C", "Ctrl+P", "Delete", "F5", "Ctrl+Q"):
+        assert shortcut in text
+    assert "拖动记录" in text
+

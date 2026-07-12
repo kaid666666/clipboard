@@ -249,6 +249,17 @@ class ClipboardLoggerApp:
             command=lambda: self.change_theme("dark"),
         )
 
+        self.help_menu = tk.Menu(self.menu_bar, tearoff=0)
+        self.menu_bar.add_cascade(label="帮助", menu=self.help_menu)
+        self.help_menu.add_command(
+            label="快捷键与使用说明",
+            accelerator="F1",
+            command=self.show_shortcuts_help,
+        )
+        self.help_menu.add_command(label="隐私说明", command=self.show_privacy_help)
+        self.help_menu.add_separator()
+        self.help_menu.add_command(label="关于", command=self.show_about)
+
         # 产品标题与状态
         self.header_frame = tk.Frame(root, padx=10, pady=8)
         self.header_frame.pack(fill="x")
@@ -1584,6 +1595,7 @@ class ClipboardLoggerApp:
                 self.delete_selected, event, tree_only=True
             ),
             "<F5>": lambda event: (self.refresh_tree_view() or "break"),
+            "<F1>": lambda event: (self.show_shortcuts_help() or "break"),
             "<Control-q>": lambda event: (self._request_quit() or "break"),
         }
         for sequence, callback in bindings.items():
@@ -1713,6 +1725,42 @@ class ClipboardLoggerApp:
             iid=record_id,
             values=(type_label, timestamp, display_text),
             tags=tags,
+        )
+
+    @staticmethod
+    def _get_shortcuts_text():
+        return (
+            "Ctrl+F　聚焦搜索\n"
+            "Enter　预览选中记录\n"
+            "Ctrl+C　复制选中记录\n"
+            "Ctrl+P　切换置顶\n"
+            "Ctrl+E　导出选中记录\n"
+            "Delete　确认删除选中记录\n"
+            "F5　刷新列表\n"
+            "Ctrl+Q　完全退出程序\n\n"
+            "双击记录可以预览；拖动记录到右侧文件夹可以归类。"
+        )
+
+    def show_shortcuts_help(self):
+        messagebox.showinfo(
+            "快捷键与使用说明", self._get_shortcuts_text(), parent=self.root
+        )
+
+    def show_privacy_help(self):
+        messagebox.showinfo(
+            "隐私说明",
+            "剪贴板历史、图片、分类和界面设置只保存在本机程序目录。\n\n"
+            "程序不会上传剪贴板内容，也不会保存搜索词或筛选条件。\n"
+            "分享截图或错误日志前，请先检查并移除敏感信息。",
+            parent=self.root,
+        )
+
+    def show_about(self):
+        messagebox.showinfo(
+            "关于剪贴板记录器",
+            "剪贴板记录器\n\n本地优先的文本与图片剪贴板历史管理工具。\n"
+            "开源协议：MIT License",
+            parent=self.root,
         )
 
     def _update_tree_overview(self, visible_count):
