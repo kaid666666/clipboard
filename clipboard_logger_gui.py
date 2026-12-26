@@ -9,6 +9,7 @@ import threading
 import os
 import shutil
 import subprocess
+import webbrowser
 from datetime import datetime
 import pystray
 from PIL import Image, ImageDraw, ImageTk
@@ -37,7 +38,9 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.5.0"
+APP_VERSION = "6.6.0"
+APP_AUTHOR = "kaid666666"
+APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
 MONO_FONT = "Consolas" if sys.platform == "win32" else "TkFixedFont"
 THUMBNAIL_CACHE_MAX_SIZE = 150
@@ -2337,14 +2340,182 @@ class ClipboardLoggerApp:
             parent=self.root,
         )
 
-    def show_about(self):
-        messagebox.showinfo(
-            "关于剪贴板记录器",
+    @staticmethod
+    def _get_about_text():
+        return (
             f"剪贴板记录器 v{APP_VERSION}\n\n"
             "本地优先的文本与图片剪贴板历史管理工具。\n"
-            "开源协议：MIT License",
-            parent=self.root,
+            f"作者：{APP_AUTHOR}\n"
+            f"GitHub 仓库：{APP_REPO_URL}\n"
+            "开源协议：MIT License"
         )
+
+    def _open_repo_url(self, window=None):
+        try:
+            webbrowser.open(APP_REPO_URL)
+        except Exception as e:
+            messagebox.showerror(
+                "错误", f"无法打开浏览器：{e}", parent=window or self.root
+            )
+
+    def show_about(self):
+        theme = self.themes[self.current_theme]
+        about_win = tk.Toplevel(self.root)
+        about_win.title("关于剪贴板记录器")
+        about_win.resizable(False, False)
+        about_win.configure(bg=theme["bg"])
+        about_win.transient(self.root)
+
+        try:
+            about_win.iconbitmap(self.icon_path)
+            if hasattr(self, "icon_photo"):
+                about_win.iconphoto(True, self.icon_photo)
+        except Exception:
+            pass
+
+        card = tk.Frame(
+            about_win,
+            bg=theme["surface"],
+            padx=20,
+            pady=18,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=theme["border_subtle"],
+        )
+        card.pack(fill="both", expand=True, padx=14, pady=(14, 10))
+
+        title_row = tk.Frame(card, bg=theme["surface"])
+        title_row.pack(fill="x")
+        tk.Label(
+            title_row,
+            text="剪贴板记录器",
+            bg=theme["surface"],
+            fg=theme["fg"],
+            font=(UI_FONT, 13, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            title_row,
+            text=f"v{APP_VERSION}",
+            bg=theme["select_bg"],
+            fg=theme["select_fg"],
+            font=(UI_FONT, 8, "bold"),
+            padx=7,
+            pady=2,
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Label(
+            card,
+            text="本地优先的文本与图片剪贴板历史管理工具。",
+            bg=theme["surface"],
+            fg=theme["muted_fg"],
+            anchor="w",
+            font=(UI_FONT, 9),
+        ).pack(fill="x", pady=(6, 12))
+
+        meta_frame = tk.Frame(card, bg=theme["surface"])
+        meta_frame.pack(fill="x")
+
+        tk.Label(
+            meta_frame,
+            text=f"作者：{APP_AUTHOR}",
+            bg=theme["surface"],
+            fg=theme["fg"],
+            anchor="w",
+            font=(UI_FONT, 9),
+        ).pack(fill="x", pady=(0, 4))
+
+        tk.Label(
+            meta_frame,
+            text="开源协议：MIT License",
+            bg=theme["surface"],
+            fg=theme["fg"],
+            anchor="w",
+            font=(UI_FONT, 9),
+        ).pack(fill="x", pady=(0, 4))
+
+        repo_row = tk.Frame(meta_frame, bg=theme["surface"])
+        repo_row.pack(fill="x")
+        tk.Label(
+            repo_row,
+            text="GitHub 仓库：",
+            bg=theme["surface"],
+            fg=theme["fg"],
+            font=(UI_FONT, 9),
+        ).pack(side="left")
+        repo_link = tk.Label(
+            repo_row,
+            text=APP_REPO_URL,
+            bg=theme["surface"],
+            fg=theme["primary_bg"],
+            font=(UI_FONT, 9, "underline"),
+            cursor="hand2",
+        )
+        repo_link.pack(side="left")
+        repo_link.bind("<Button-1>", lambda _e: self._open_repo_url(about_win))
+
+        btn_bar = tk.Frame(about_win, bg=theme["bg"])
+        btn_bar.pack(fill="x", padx=14, pady=(0, 14))
+
+        tk.Button(
+            btn_bar,
+            text="打开 GitHub 仓库",
+            command=lambda: self._open_repo_url(about_win),
+            bg=theme["primary_bg"],
+            fg="#ffffff",
+            activebackground=theme["primary_hover"],
+            activeforeground="#ffffff",
+            font=(UI_FONT, 9, "bold"),
+            padx=12,
+            pady=5,
+            bd=0,
+            relief="flat",
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Button(
+            btn_bar,
+            text="复制链接",
+            command=lambda: self.copy_to_clipboard(
+                APP_REPO_URL, about_win, show_message=False
+            ),
+            bg=theme["button_bg"],
+            fg=theme["button_fg"],
+            activebackground=theme["button_hover"],
+            activeforeground=theme["button_fg"],
+            font=(UI_FONT, 9),
+            padx=10,
+            pady=5,
+            bd=0,
+            relief="flat",
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Button(
+            btn_bar,
+            text="关闭",
+            command=about_win.destroy,
+            bg=theme["button_bg"],
+            fg=theme["button_fg"],
+            activebackground=theme["button_hover"],
+            activeforeground=theme["button_fg"],
+            font=(UI_FONT, 9),
+            padx=12,
+            pady=5,
+            bd=0,
+            relief="flat",
+            cursor="hand2",
+        ).pack(side="right")
+
+        about_win.bind("<Escape>", lambda _e: about_win.destroy())
+        about_win.update_idletasks()
+        try:
+            rx = self.root.winfo_rootx() + (self.root.winfo_width() - about_win.winfo_width()) // 2
+            ry = self.root.winfo_rooty() + (self.root.winfo_height() - about_win.winfo_height()) // 2
+            about_win.geometry(f"+{max(20, rx)}+{max(20, ry)}")
+        except Exception:
+            pass
+        about_win.grab_set()
+        about_win.focus_set()
 
     def _update_tree_overview(self, visible_count):
         total_count = len(self.clipboard_history)

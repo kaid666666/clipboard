@@ -683,3 +683,14 @@ def test_save_edited_content_only_dedupes_against_text_records(monkeypatch):
     assert written == ["same.png"]
 
 
+def test_about_text_includes_author_and_github_repo():
+    text = ClipboardLoggerApp._get_about_text()
+
+    assert clipboard_logger_gui.APP_VERSION in text
+    assert clipboard_logger_gui.APP_AUTHOR == "kaid666666"
+    assert clipboard_logger_gui.APP_REPO_URL == "https://github.com/kaid666666/clipboard"
+    assert "kaid666666" in text
+    assert "https://github.com/kaid666666/clipboard" in text
+
+
+
