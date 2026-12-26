@@ -115,13 +115,26 @@ def dedupe_all(history: List[Record]) -> DedupeResult:
                 if rid and rid != keep_id:
                     remove_ids.add(rid)
 
+    pinned_changed = any(
+        bool(rec.get("pinned")) != bool(pinned_by_keep_id[rid])
+        for _, rec in indexed
+        for rid in [str(rec.get("id") or "")]
+        if rid and rid in pinned_by_keep_id
+    )
+    changed = bool(remove_ids) or pinned_changed
+    if not changed and len(indexed) == len(history):
+        return DedupeResult(
+            history=list(history),
+            removed_ids=set(),
+            removed_image_filenames=[],
+            changed=False,
+        )
+
     still_used_filenames: Set[str] = set()
     removed_image_filenames: List[str] = []
 
     new_history: List[Record] = []
-    for rec in history:
-        if not isinstance(rec, dict):
-            continue
+    for _, rec in indexed:
         rid = str(rec.get("id") or "")
         if rid and rid in remove_ids:
             if _is_image_record(rec):
@@ -131,14 +144,18 @@ def dedupe_all(history: List[Record]) -> DedupeResult:
             continue
 
         if rid and rid in keep_ids:
-            updated = dict(rec)
-            if rid in pinned_by_keep_id:
-                updated["pinned"] = bool(pinned_by_keep_id[rid])
-            if _is_image_record(updated):
-                fname = str(updated.get("content") or "")
+            target_pinned = bool(pinned_by_keep_id.get(rid, rec.get("pinned")))
+            if bool(rec.get("pinned")) != target_pinned:
+                updated = dict(rec)
+                updated["pinned"] = target_pinned
+                out_rec = updated
+            else:
+                out_rec = rec
+            if _is_image_record(out_rec):
+                fname = str(out_rec.get("content") or "")
                 if fname:
                     still_used_filenames.add(fname)
-            new_history.append(updated)
+            new_history.append(out_rec)
             continue
 
         # 既不在 keep_ids 也不在 remove_ids：属于未参与去重的记录（例如未知类型、缺 id 等）
@@ -146,20 +163,13 @@ def dedupe_all(history: List[Record]) -> DedupeResult:
             fname = str(rec.get("content") or "")
             if fname:
                 still_used_filenames.add(fname)
-        new_history.append(dict(rec))
+        new_history.append(rec)
 
     safe_removed: List[str] = []
     for fname in removed_image_filenames:
         if fname and fname not in still_used_filenames:
             safe_removed.append(fname)
 
-    changed = bool(remove_ids) or any(
-        (rid in pinned_by_keep_id and bool(rec.get("pinned")) != bool(pinned_by_keep_id[rid]))
-        for rec in history
-        if isinstance(rec, dict)
-        for rid in [str(rec.get("id") or "")]
-        if rid
-    )
     return DedupeResult(
         history=new_history,
         removed_ids=remove_ids,
@@ -207,7 +217,7 @@ def apply_new_text(
             "folder_id": None,
         }
         return ApplyEventResult(
-            history=[dict(r) for r in history] + [record],
+            history=[r for _, r in indexed] + [record],
             created_ids=[new_id],
             updated_ids=[],
             removed_ids=set(),
@@ -259,15 +269,11 @@ def apply_new_text(
         updated_ids.append(keep_id)
 
     new_history: List[Record] = []
-    for rec in history:
-        if not isinstance(rec, dict):
-            continue
+    for _, rec in indexed:
         rid = str(rec.get("id") or "")
-        if rid and rid in removed_ids:
+        if rid and (rid in removed_ids or rid in moved_ids):
             continue
-        if rid and rid in moved_ids:
-            continue
-        new_history.append(dict(rec))
+        new_history.append(rec)
     new_history.extend(moved_records)
 
     return ApplyEventResult(
@@ -311,7 +317,7 @@ def apply_new_image_hash(
             "image_hash": image_hash,
         }
         return ApplyEventResult(
-            history=[dict(r) for r in history] + [record],
+            history=[r for _, r in indexed] + [record],
             created_ids=[new_id],
             updated_ids=[],
             removed_ids=set(),
@@ -363,34 +369,30 @@ def apply_new_image_hash(
         moved_ids.add(keep_id)
         updated_ids.append(keep_id)
 
-    # 收集要删除的图片文件名
-    keep_filenames: Set[str] = {str(r.get("content") or "") for r in moved_records if r.get("type") == "image"}
-    for rec in history:
-        if not isinstance(rec, dict):
-            continue
-        rid = str(rec.get("id") or "")
-        if rid and rid in removed_ids and _is_image_record(rec):
-            fname = str(rec.get("content") or "")
-            if fname and fname not in keep_filenames:
-                removed_image_filenames.append(fname)
-
+    # 单次遍历完成过滤、被移除图片收集与仍在用文件名统计
+    still_used_filenames: Set[str] = {
+        str(r.get("content") or "")
+        for r in moved_records
+        if _is_image_record(r) and r.get("content")
+    }
     new_history: List[Record] = []
-    for rec in history:
-        if not isinstance(rec, dict):
-            continue
+    for _, rec in indexed:
         rid = str(rec.get("id") or "")
         if rid and rid in removed_ids:
+            if _is_image_record(rec):
+                fname = str(rec.get("content") or "")
+                if fname:
+                    removed_image_filenames.append(fname)
             continue
         if rid and rid in moved_ids:
             continue
-        new_history.append(dict(rec))
+        if _is_image_record(rec):
+            fname = str(rec.get("content") or "")
+            if fname:
+                still_used_filenames.add(fname)
+        new_history.append(rec)
     new_history.extend(moved_records)
 
-    still_used_filenames = {
-        str(rec.get("content") or "")
-        for rec in new_history
-        if _is_image_record(rec) and rec.get("content")
-    }
     removed_image_filenames = [
         fname for fname in removed_image_filenames if fname not in still_used_filenames
     ]

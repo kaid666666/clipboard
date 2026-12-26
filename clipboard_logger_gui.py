@@ -1,6 +1,7 @@
 import tkinter as tk
+import gc
 import logging
-from collections import deque
+from collections import OrderedDict, deque
 from tkinter import scrolledtext, messagebox, ttk, filedialog, simpledialog
 import pyperclip
 import time
@@ -37,6 +38,13 @@ except ImportError:
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
 APP_VERSION = "6.5.0"
+UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
+MONO_FONT = "Consolas" if sys.platform == "win32" else "TkFixedFont"
+THUMBNAIL_CACHE_MAX_SIZE = 150
+IDLE_MEMORY_TRIM_DELAY_MS = 10000
+EVENT_POLL_ACTIVE_MS = 100
+EVENT_POLL_IDLE_MS = 350
+CLIPBOARD_POLL_INTERVAL_SECONDS = 0.6
 
 
 def enable_windows_dpi_awareness():
@@ -47,6 +55,35 @@ def enable_windows_dpi_awareness():
         import ctypes
 
         return bool(ctypes.windll.user32.SetProcessDpiAwarenessContext(-4))
+    except (AttributeError, OSError):
+        return False
+
+
+def get_clipboard_sequence_number():
+    """读取 Windows 剪贴板序号（零开销，不加锁）；非 Windows 返回 None。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def trim_process_working_set():
+    """在 Windows 上提示系统回收闲置工作集内存，失败时安全忽略。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        return bool(
+            ctypes.windll.kernel32.SetProcessWorkingSetSize(
+                handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)
+            )
+        )
     except (AttributeError, OSError):
         return False
 
@@ -91,43 +128,45 @@ class ClipboardLoggerApp:
         self._last_window_size = (width, height)
         root.geometry(f"{width}x{height}")
 
-        # 缩略图缓存字典
-        self.thumbnail_cache = {}
+        # 缩略图有界 LRU 缓存与待机内存回收状态
+        self.thumbnail_cache = OrderedDict()
+        self._thumbnails_trimmed = False
+        self._memory_trim_after_id = None
 
         # UI 密度（非最大化更紧凑，最大化更舒展）
         self._density_after_id = None
         self._ui_density_presets = {
             "compact": {
-                "thumbnail_size": (72, 44),
-                "tree_row_pad": 6,
+                "thumbnail_size": (76, 46),
+                "tree_row_pad": 8,
                 "preview_col_extra": 14,
-                "tree_font": ("Segoe UI", 9),
-                "heading_font": ("Segoe UI", 9, "bold"),
-                "heading_padding": (4, 1, 4, 1),
-                "title_font": ("Segoe UI", 10, "bold"),
-                "help_font": ("Segoe UI", 9),
-                "main_paned_padx": 8,
-                "main_paned_pady": 4,
-                "side_inner_padx": 8,
-                "side_inner_pady": 8,
-                "button_frame_padx": 8,
-                "button_frame_pady": 2,
+                "tree_font": (UI_FONT, 9),
+                "heading_font": (UI_FONT, 9, "bold"),
+                "heading_padding": (6, 5, 6, 5),
+                "title_font": (UI_FONT, 10, "bold"),
+                "help_font": (UI_FONT, 8),
+                "main_paned_padx": 12,
+                "main_paned_pady": 8,
+                "side_inner_padx": 0,
+                "side_inner_pady": 0,
+                "button_frame_padx": 0,
+                "button_frame_pady": 0,
             },
             "normal": {
-                "thumbnail_size": (160, 100),
+                "thumbnail_size": (148, 92),
                 "tree_row_pad": 10,
-                "preview_col_extra": 20,
-                "tree_font": ("Segoe UI", 10),
-                "heading_font": ("Segoe UI", 10, "bold"),
-                "heading_padding": (8, 2, 8, 2),
-                "title_font": ("Segoe UI", 11, "bold"),
-                "help_font": ("Segoe UI", 10),
-                "main_paned_padx": 10,
-                "main_paned_pady": 5,
-                "side_inner_padx": 10,
-                "side_inner_pady": 10,
-                "button_frame_padx": 10,
-                "button_frame_pady": 5,
+                "preview_col_extra": 18,
+                "tree_font": (UI_FONT, 10),
+                "heading_font": (UI_FONT, 10, "bold"),
+                "heading_padding": (8, 6, 8, 6),
+                "title_font": (UI_FONT, 10, "bold"),
+                "help_font": (UI_FONT, 9),
+                "main_paned_padx": 14,
+                "main_paned_pady": 10,
+                "side_inner_padx": 0,
+                "side_inner_pady": 0,
+                "button_frame_padx": 0,
+                "button_frame_pady": 0,
             },
         }
         self._ui_density = self._determine_ui_density()
@@ -156,6 +195,7 @@ class ClipboardLoggerApp:
         # 文件夹分类数据
         self.folders = []
         self._folder_list_ids = []
+        self._folder_name_by_id = {}
         self.current_folder_id = None  # None 表示“全部”
         self.load_folders()
 
@@ -163,50 +203,107 @@ class ClipboardLoggerApp:
         self.style = ttk.Style()
         self._default_ttk_theme = self.style.theme_use()
         
-        # 定义主题颜色
+        # 定义现代分层双主题色板（Slate Light / Slate Dark）
         self.themes = {
             "light": {
-                "bg": "#ffffff",
-                "fg": "#000000",
-                "button_bg": "#e1e1e1",
-                "button_fg": "#000000",
+                "bg": "#f1f5f9",
+                "surface": "#ffffff",
+                "surface_alt": "#f8fafc",
+                "border": "#cbd5e1",
+                "border_subtle": "#e2e8f0",
+                "fg": "#0f172a",
+                "muted_fg": "#64748b",
+                "button_bg": "#f1f5f9",
+                "button_hover": "#e2e8f0",
+                "button_fg": "#1e293b",
+                "button_disabled_fg": "#94a3b8",
                 "text_bg": "#ffffff",
-                "text_fg": "#000000",
-                "status_bg": "#f0f0f0",
-                "status_fg": "#000000",
+                "text_fg": "#0f172a",
+                "status_bg": "#f8fafc",
+                "status_fg": "#475569",
+                "select_bg": "#dbeafe",
+                "select_fg": "#1e3a8a",
+                "pinned_bg": "#fef3c7",
+                "pinned_fg": "#78350f",
+                "heading_bg": "#f1f5f9",
+                "heading_fg": "#334155",
                 "primary_bg": "#2563eb",
                 "primary_hover": "#1d4ed8",
                 "danger_bg": "#dc2626",
                 "danger_hover": "#b91c1c",
-                "muted_fg": "#5f6368",
+                "danger_soft_bg": "#fef2f2",
+                "danger_soft_hover": "#fee2e2",
+                "danger_soft_fg": "#b91c1c",
+                "pill_idle_bg": "#e2e8f0",
+                "pill_idle_fg": "#475569",
+                "pill_run_bg": "#dcfce7",
+                "pill_run_fg": "#166534",
+                "pill_run_dot": "#16a34a",
+                "pill_err_bg": "#fee2e2",
+                "pill_err_fg": "#b91c1c",
+                "thumb_bg": "#f1f5f9",
+                "scroll_trough": "#f1f5f9",
+                "scroll_thumb": "#cbd5e1",
+                "scroll_thumb_hover": "#94a3b8",
             },
             "dark": {
-                "bg": "#2b2b2b",
-                "fg": "#ffffff",
-                "button_bg": "#3b3b3b",
-                "button_fg": "#ffffff",
-                "text_bg": "#1e1e1e",
-                "text_fg": "#ffffff",
-                "status_bg": "#1e1e1e",
-                "status_fg": "#ffffff",
+                "bg": "#0f172a",
+                "surface": "#1e293b",
+                "surface_alt": "#172033",
+                "border": "#334155",
+                "border_subtle": "#273449",
+                "fg": "#f1f5f9",
+                "muted_fg": "#94a3b8",
+                "button_bg": "#263348",
+                "button_hover": "#334155",
+                "button_fg": "#f1f5f9",
+                "button_disabled_fg": "#64748b",
+                "text_bg": "#1e293b",
+                "text_fg": "#f1f5f9",
+                "status_bg": "#111c30",
+                "status_fg": "#94a3b8",
+                "select_bg": "#254b8a",
+                "select_fg": "#f8fafc",
+                "pinned_bg": "#382e18",
+                "pinned_fg": "#fde68a",
+                "heading_bg": "#172033",
+                "heading_fg": "#cbd5e1",
                 "primary_bg": "#3b82f6",
-                "primary_hover": "#60a5fa",
+                "primary_hover": "#2563eb",
                 "danger_bg": "#ef4444",
-                "danger_hover": "#f87171",
-                "muted_fg": "#aeb4bf",
-            }
+                "danger_hover": "#dc2626",
+                "danger_soft_bg": "#3b1d24",
+                "danger_soft_hover": "#4c222b",
+                "danger_soft_fg": "#fca5a5",
+                "pill_idle_bg": "#1e293b",
+                "pill_idle_fg": "#94a3b8",
+                "pill_run_bg": "#133224",
+                "pill_run_fg": "#86efac",
+                "pill_run_dot": "#22c55e",
+                "pill_err_bg": "#3b1d24",
+                "pill_err_fg": "#fca5a5",
+                "thumb_bg": "#273549",
+                "scroll_trough": "#0f172a",
+                "scroll_thumb": "#334155",
+                "scroll_thumb_hover": "#475569",
+            },
         }
+        self._hover_buttons = []
         self.current_theme = self.ui_settings["theme"]
 
         self.is_monitoring = False
         self.previous_content = ""
         self.previous_image_hash = None
+        self._last_clipboard_seq = None
+        self._monitor_stop_event = threading.Event()
         self.monitoring_thread = None
         self.tray_icon = None
         self.clipboard_history = []
+        self._record_by_id = {}
         self._refresh_tree_after_id = None
         self._refresh_folders_after_id = None
         self._event_queue: "queue.Queue[dict]" = queue.Queue()
+        self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
         self._save_log_after_id = None
         self._context_menu_visible = False
         self._history_revision = 0
@@ -274,54 +371,94 @@ class ClipboardLoggerApp:
         self.help_menu.add_separator()
         self.help_menu.add_command(label="关于", command=self.show_about)
 
-        # 产品标题与状态
-        self.header_frame = tk.Frame(root, padx=10, pady=8)
+        # 顶部栏：左=标题/副标题，右=状态胶囊徽标 + 主/次操作按钮
+        preset = self._ui_density_presets.get(self._ui_density, self._ui_density_presets["compact"])
+        self.header_frame = tk.Frame(root, padx=14, pady=10)
         self.header_frame.pack(fill="x")
+        self.header_frame.columnconfigure(0, weight=1)
+        self.header_frame.columnconfigure(1, weight=0)
+
         self.header_title = tk.Label(
             self.header_frame,
             text="剪贴板记录器",
             anchor="w",
-            font=("Segoe UI", 16, "bold"),
+            font=(UI_FONT, 15, "bold"),
         )
-        self.header_title.pack(anchor="w")
+        self.header_title.grid(row=0, column=0, sticky="w")
         self.header_subtitle = tk.Label(
             self.header_frame,
-            text="本地保存 · 文本与图片 · 搜索分类",
+            text="本地优先 · 文本与图片 · 搜索分类",
             anchor="w",
-            font=("Segoe UI", 9),
+            font=(UI_FONT, 9),
         )
-        self.header_subtitle.pack(anchor="w", pady=(2, 0))
+        self.header_subtitle.grid(row=1, column=0, sticky="w", pady=(2, 0))
 
-        self.status_label = tk.Label(root, text="监控状态：未启动", anchor="w", padx=10)
-        self.status_label.pack(fill="x")
+        self.header_right = tk.Frame(self.header_frame)
+        self.header_right.grid(row=0, column=1, rowspan=2, sticky="e")
 
-        # 按钮框架
-        preset = self._ui_density_presets.get(self._ui_density, self._ui_density_presets["compact"])
-        self.button_frame = tk.Frame(root, padx=preset["button_frame_padx"], pady=preset["button_frame_pady"])
-        self.button_frame.pack(fill="x")
+        # 状态胶囊徽标（柔和底色 + 彩色圆点 + 状态 · 记录数）
+        self.status_pill = tk.Frame(self.header_right, padx=10, pady=4, bd=0, highlightthickness=1)
+        self.status_pill.pack(side="left", padx=(0, 12))
+        self.status_dot = tk.Label(self.status_pill, text="●", font=(UI_FONT, 9))
+        self.status_dot.pack(side="left", padx=(0, 5))
+        self.status_label = tk.Label(
+            self.status_pill, text="未启动 · 共 0 条", anchor="e", font=(UI_FONT, 9, "bold")
+        )
+        self.status_label.pack(side="left")
+        self._monitor_state = "idle"
 
-        # 开始/停止 按钮
+        # 主操作按钮区（开始/停止 + 清空）
+        self.button_frame = tk.Frame(
+            self.header_right,
+            padx=preset["button_frame_padx"],
+            pady=preset["button_frame_pady"],
+        )
+        self.button_frame.pack(side="left")
+
         self.toggle_button = tk.Button(
             self.button_frame,
             text="▶ 开始监控",
             command=self.toggle_monitoring,
-            font=("Segoe UI", 10, "bold"),
+            font=(UI_FONT, 9, "bold"),
             padx=14,
-            pady=5,
+            pady=6,
+            bd=0,
             relief="flat",
             cursor="hand2",
         )
         self.toggle_button.pack(side="left")
+        self._register_hover_button(self.toggle_button, role="monitor")
 
-        # 清理日志 按钮
         self.clear_button = tk.Button(
-            self.button_frame, text="清空全部记录", command=self.clear_log, state=tk.DISABLED
+            self.button_frame,
+            text="清空全部",
+            command=self.clear_log,
+            state=tk.DISABLED,
+            font=(UI_FONT, 9),
+            padx=11,
+            pady=5,
+            bd=0,
+            relief="flat",
+            highlightthickness=1,
+            cursor="hand2",
         )
-        self.clear_button.pack(side="right")
+        self.clear_button.pack(side="left", padx=(8, 0))
+        self._register_hover_button(self.clear_button, role="danger_soft")
 
-        # 主区域：左侧列表 + 右侧说明/功能面板
+        self.header_divider = tk.Frame(root, height=1)
+        self.header_divider.pack(fill="x")
+
+        # 底部状态栏先于中间主区域 pack，避免小窗口高度下被 main_paned 挤压裁剪
+        self.statusbar = tk.Label(
+            root, text="就绪", bd=0, padx=12, pady=4, anchor="w", font=(UI_FONT, 8)
+        )
+        self.statusbar.pack(side=tk.BOTTOM, fill=tk.X)
+        self.statusbar_divider = tk.Frame(root, height=1)
+        self.statusbar_divider.pack(side=tk.BOTTOM, fill=tk.X)
+
+        # 主区域：左侧筛选+列表卡片 + 右侧分类+快捷操作卡片（无需切 Tab）
         self.main_paned = tk.PanedWindow(
-            root, orient=tk.HORIZONTAL, sashrelief=tk.RAISED, sashwidth=4, bd=0
+            root, orient=tk.HORIZONTAL, sashrelief=tk.FLAT, sashwidth=8, bd=0
         )
         self.main_paned.pack(
             padx=preset["main_paned_padx"],
@@ -330,193 +467,95 @@ class ClipboardLoggerApp:
             expand=True,
         )
 
-        self.tree_frame = tk.Frame(self.main_paned)
-        self.side_panel = tk.Frame(self.main_paned, width=280)
+        self.tree_frame = tk.Frame(self.main_paned, bd=0, highlightthickness=1)
+        self.side_panel = tk.Frame(self.main_paned, width=264)
         self.main_paned.add(self.tree_frame, stretch="always")
-        self.main_paned.add(self.side_panel, stretch="never", minsize=240)
+        self.main_paned.add(self.side_panel, stretch="never", minsize=236)
 
-        # 右侧面板（内层用于 padding）
-        self.side_panel_inner = ttk.Notebook(self.side_panel)
-        self.side_panel_inner.pack(
-            fill="both",
-            expand=True,
-            padx=preset["side_inner_padx"],
-            pady=preset["side_inner_pady"],
-        )
-        self.filter_panel = tk.Frame(self.side_panel_inner)
-        self.actions_panel = tk.Frame(self.side_panel_inner)
-        self.side_panel_inner.add(self.filter_panel, text="筛选与分类")
-        self.side_panel_inner.add(self.actions_panel, text="记录操作")
+        # ---- 左侧主卡片：顶部常驻搜索/筛选栏 + 统计条 + 列表 ----
+        self.toolbar_frame = tk.Frame(self.tree_frame, padx=10, pady=8)
+        self.toolbar_frame.pack(side="top", fill="x")
 
         self.side_search_title = tk.Label(
-            self.filter_panel,
-            text="搜索过滤",
+            self.toolbar_frame,
+            text="搜索",
             anchor="w",
-            font=preset["title_font"],
+            font=(UI_FONT, 9, "bold"),
         )
-        self.side_search_title.pack(fill="x")
+        self.side_search_title.pack(side="left", padx=(0, 6))
 
-        self.side_search_entry = tk.Entry(self.filter_panel, textvariable=self.search_var)
-        self.side_search_entry.pack(fill="x", pady=(6, 6))
+        self.search_box_wrap = tk.Frame(self.toolbar_frame, bd=0, highlightthickness=1)
+        self.search_box_wrap.pack(side="left", fill="x", expand=True)
+
+        self.side_search_entry = tk.Entry(
+            self.search_box_wrap,
+            textvariable=self.search_var,
+            bd=0,
+            relief="flat",
+            highlightthickness=0,
+            font=(UI_FONT, 9),
+        )
+        self.side_search_entry.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
         self.search_var.trace_add("write", self._on_search_changed)
-        self.side_search_controls = tk.Frame(self.filter_panel)
-        self.side_search_controls.pack(fill="x", pady=(0, 12))
 
         self.btn_clear_search = tk.Button(
-            self.side_search_controls,
-            text="清空搜索",
+            self.search_box_wrap,
+            text="×",
             command=self.clear_search,
             state=tk.DISABLED,
+            font=(UI_FONT, 10, "bold"),
+            padx=6,
+            pady=0,
+            bd=0,
+            relief="flat",
+            cursor="hand2",
         )
-        self.btn_clear_search.pack(side="left")
+        self.btn_clear_search.pack(side="right", fill="y")
+        self._register_hover_button(self.btn_clear_search, role="input_ghost")
+
+        self.side_search_controls = tk.Frame(self.toolbar_frame)
+        self.side_search_controls.pack(side="left", padx=(10, 0))
 
         self.chk_only_pinned = tk.Checkbutton(
             self.side_search_controls,
             text="仅置顶",
             variable=self.only_pinned_var,
             command=self.refresh_tree_view,
+            font=(UI_FONT, 9),
+            cursor="hand2",
         )
-        self.chk_only_pinned.pack(side="right")
+        self.chk_only_pinned.pack(side="left")
 
-        self.sort_controls = tk.Frame(self.filter_panel)
-        self.sort_controls.pack(fill="x", pady=(0, 12))
-        self.sort_label = tk.Label(self.sort_controls, text="排序", anchor="w")
-        self.sort_label.pack(side="left")
-        self.sort_menu = tk.OptionMenu(
+        self.sort_controls = tk.Frame(self.toolbar_frame)
+        self.sort_controls.pack(side="right", padx=(10, 0))
+        self.sort_label = tk.Label(
+            self.sort_controls, text="排序", anchor="w", font=(UI_FONT, 9)
+        )
+        self.sort_label.pack(side="left", padx=(0, 6))
+        self.sort_menu = ttk.Combobox(
             self.sort_controls,
-            self.sort_var,
-            "置顶优先",
-            "最新优先",
-            "最早优先",
-            command=lambda _value: self.refresh_tree_view(
-                keep_selection=True, keep_yview=False
-            ),
+            textvariable=self.sort_var,
+            values=("置顶优先", "最新优先", "最早优先"),
+            state="readonly",
+            width=9,
+            font=(UI_FONT, 9),
         )
-        self.sort_menu.pack(side="right", fill="x", expand=True, padx=(8, 0))
+        self.sort_menu.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self.refresh_tree_view(keep_selection=True, keep_yview=False),
+        )
+        self.sort_menu.pack(side="left")
 
-        self.side_folders_title = tk.Label(
-            self.filter_panel,
-            text="文件夹分类",
-            anchor="w",
-            font=preset["title_font"],
-        )
-        self.side_folders_title.pack(fill="x")
+        self.toolbar_divider = tk.Frame(self.tree_frame, height=1)
+        self.toolbar_divider.pack(side="top", fill="x")
 
-        self.folder_listbox = tk.Listbox(self.filter_panel, height=5, activestyle="none")
-        self.folder_listbox.pack(fill="x", pady=(6, 6))
-        self.folder_listbox.bind("<<ListboxSelect>>", self.on_folder_select)
-
-        self.folder_buttons_frame = tk.Frame(self.filter_panel)
-        self.folder_buttons_frame.pack(fill="x", pady=(0, 12))
-
-        self.btn_new_folder = tk.Button(
-            self.folder_buttons_frame, text="新建", command=self.create_folder
-        )
-        self.btn_rename_folder = tk.Button(
-            self.folder_buttons_frame, text="重命名", command=self.rename_selected_folder
-        )
-        self.btn_delete_folder = tk.Button(
-            self.folder_buttons_frame, text="删除", command=self.delete_selected_folder
-        )
-
-        self.btn_new_folder.pack(side="left")
-        self.btn_rename_folder.pack(side="left", padx=6)
-        self.btn_delete_folder.pack(side="right")
-
-        # 初始填充文件夹列表（日志加载后会刷新数量）
-        self.refresh_folder_list(keep_selection=False)
-        try:
-            self.folder_listbox.selection_clear(0, tk.END)
-            self.folder_listbox.selection_set(0)
-            self.folder_listbox.activate(0)
-        except Exception:
-            pass
-
-        self.side_help_title = tk.Label(
-            self.actions_panel,
-            text="使用说明",
-            anchor="w",
-            font=preset["title_font"],
-        )
-        self.side_help_title.pack(fill="x")
-
-        self.side_help_body = tk.Text(
-            self.actions_panel,
-            height=4,
-            width=1,
-            wrap="char",
-            bd=0,
-            highlightthickness=0,
-            relief="flat",
-            cursor="arrow",
-            takefocus=0,
-        )
-        try:
-            self.side_help_body.configure(font=preset["help_font"])
-        except Exception:
-            pass
-        self._set_help_text(self._get_sidebar_help_text())
-        self.side_help_body.pack(fill="x", pady=(6, 12))
-
-        ttk.Separator(self.actions_panel, orient="horizontal").pack(fill="x", pady=(0, 12))
-
-        self.side_actions_title = tk.Label(
-            self.actions_panel,
-            text="快捷操作",
-            anchor="w",
-            font=preset["title_font"],
-        )
-        self.side_actions_title.pack(fill="x", pady=(0, 6))
-
-        self.selection_context_label = tk.Label(
-            self.actions_panel,
-            text="未选择记录",
-            anchor="w",
-            justify="left",
-            font=("Segoe UI", 9),
-        )
-        self.selection_context_label.pack(fill="x", pady=(0, 6))
-
-        self.side_buttons_frame = tk.Frame(self.actions_panel)
-        self.side_buttons_frame.pack(fill="x")
-
-        self.btn_preview_selected = tk.Button(
-            self.side_buttons_frame, text="预览选中", command=self.preview_selected
-        )
-        self.btn_copy_selected = tk.Button(
-            self.side_buttons_frame, text="复制选中", command=self.copy_selected
-        )
-        self.btn_toggle_pin = tk.Button(
-            self.side_buttons_frame, text="置顶选中", command=self.toggle_pin_selected
-        )
-        self.btn_delete_selected = tk.Button(
-            self.side_buttons_frame, text="删除选中", command=self.delete_selected
-        )
-        self.btn_export_selected = tk.Button(
-            self.side_buttons_frame, text="导出选中…", command=self.export_selected_record
-        )
-        self.btn_open_images_dir = tk.Button(
-            self.side_buttons_frame, text="打开图片目录", command=self.open_images_dir
-        )
-        self.btn_open_log_file = tk.Button(
-            self.side_buttons_frame, text="打开日志文件", command=self.open_log_file
-        )
-
-        for btn in (
-            self.btn_preview_selected,
-            self.btn_copy_selected,
-            self.btn_toggle_pin,
-            self.btn_delete_selected,
-            self.btn_export_selected,
-        ):
-            btn.pack(fill="x", pady=2)
-        
         self.tree_summary_label = tk.Label(
             self.tree_frame,
             text="共 0 条",
             anchor="w",
-            padx=6,
-            pady=3,
+            padx=10,
+            pady=4,
+            font=(UI_FONT, 8),
         )
         self.tree_summary_label.pack(side="top", fill="x")
 
@@ -530,50 +569,239 @@ class ClipboardLoggerApp:
         self.tree.heading("#0", text="预览", anchor="center")
         self.tree.heading("类型", text="类型", anchor="center")
         self.tree.heading("时间", text="时间", anchor="center")
-        self.tree.heading("内容", text="内容", anchor="center")
+        self.tree.heading("内容", text="内容", anchor="w")
         self.tree.column(
             "#0",
             width=self.thumbnail_size[0] + preset["preview_col_extra"],
             stretch=False,
             anchor="center",
         )
-        self.tree.column("类型", width=70, stretch=False, anchor="center")
-        self.tree.column("时间", width=150, stretch=False, anchor="center")
-        self.tree.column("内容", width=400, stretch=True, anchor="w")
-        
-        # 调整行高以适应图片缩略图
+        self.tree.column("类型", width=62, stretch=False, anchor="center")
+        self.tree.column("时间", width=148, stretch=False, anchor="center")
+        self.tree.column("内容", width=380, stretch=True, anchor="w")
+
         self.style.configure("Treeview", rowheight=self._get_tree_rowheight())
-        
-        # 右侧容器：滚动条 + 顶部/底部按钮
+
+        # 右侧滚动条 + 顶部/底部跳转按钮
         self.scroll_frame = tk.Frame(self.tree_frame)
         self.scroll_frame.pack(side="right", fill="y")
 
-        # 到顶部按钮 ▲
         self.btn_scroll_top = tk.Button(
-            self.scroll_frame, text="▲", width=2, command=self.scroll_to_top
+            self.scroll_frame,
+            text="▲",
+            width=2,
+            command=self.scroll_to_top,
+            font=(UI_FONT, 7),
+            bd=0,
+            relief="flat",
+            cursor="hand2",
         )
-        self.btn_scroll_top.pack(side="top")
+        self.btn_scroll_top.pack(side="top", pady=(0, 1))
+        self._register_hover_button(self.btn_scroll_top, role="ghost")
 
-        # 添加滚动条
-        scrollbar = ttk.Scrollbar(self.scroll_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="top", fill="y", expand=True)
+        self.tree_scrollbar = ttk.Scrollbar(
+            self.scroll_frame, orient="vertical", command=self.tree.yview
+        )
+        self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
+        self.tree_scrollbar.pack(side="top", fill="y", expand=True)
 
-        # 到底部按钮 ▼
         self.btn_scroll_bottom = tk.Button(
-            self.scroll_frame, text="▼", width=2, command=self.scroll_to_bottom
+            self.scroll_frame,
+            text="▼",
+            width=2,
+            command=self.scroll_to_bottom,
+            font=(UI_FONT, 7),
+            bd=0,
+            relief="flat",
+            cursor="hand2",
         )
-        self.btn_scroll_bottom.pack(side="bottom")
+        self.btn_scroll_bottom.pack(side="bottom", pady=(1, 0))
+        self._register_hover_button(self.btn_scroll_bottom, role="ghost")
 
-        # 放置Treeview
         self.tree.pack(side="left", fill="both", expand=True)
         self.empty_state_label = tk.Label(
             self.tree_frame,
             text="",
             justify="center",
-            padx=20,
-            pady=12,
+            padx=24,
+            pady=14,
+            font=(UI_FONT, 10),
         )
+
+        # ---- 右侧统一面板：上半部文件夹卡片（常驻可拖入）+ 下半部记录操作卡片 ----
+        self.side_panel_inner = tk.Frame(self.side_panel)
+        self.side_panel_inner.pack(
+            fill="both",
+            expand=True,
+            padx=preset["side_inner_padx"],
+            pady=preset["side_inner_pady"],
+        )
+
+        self.filter_panel = tk.Frame(
+            self.side_panel_inner, padx=10, pady=8, bd=0, highlightthickness=1
+        )
+        self.filter_panel.pack(fill="both", expand=True, pady=(0, 8))
+
+        self.folders_header_row = tk.Frame(self.filter_panel)
+        self.folders_header_row.pack(fill="x", pady=(0, 6))
+        self.side_folders_title = tk.Label(
+            self.folders_header_row,
+            text="文件夹分类",
+            anchor="w",
+            font=preset["title_font"],
+        )
+        self.side_folders_title.pack(side="left")
+        self.folders_hint_label = tk.Label(
+            self.folders_header_row,
+            text="拖入归类",
+            anchor="e",
+            font=(UI_FONT, 8),
+        )
+        self.folders_hint_label.pack(side="right")
+
+        self.folder_listbox = tk.Listbox(
+            self.filter_panel,
+            height=6,
+            activestyle="none",
+            font=(UI_FONT, 9),
+            bd=0,
+            highlightthickness=1,
+            relief="flat",
+            exportselection=False,
+        )
+        self.folder_listbox.pack(fill="both", expand=True, pady=(0, 8))
+        self.folder_listbox.bind("<<ListboxSelect>>", self.on_folder_select)
+
+        self.folder_buttons_frame = tk.Frame(self.filter_panel)
+        self.folder_buttons_frame.pack(fill="x")
+        for col in range(3):
+            self.folder_buttons_frame.columnconfigure(col, weight=1)
+
+        self.btn_new_folder = tk.Button(
+            self.folder_buttons_frame,
+            text="新建",
+            command=self.create_folder,
+            font=(UI_FONT, 9),
+            pady=4,
+            bd=0,
+            relief="flat",
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self.btn_rename_folder = tk.Button(
+            self.folder_buttons_frame,
+            text="重命名",
+            command=self.rename_selected_folder,
+            font=(UI_FONT, 9),
+            pady=4,
+            bd=0,
+            relief="flat",
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self.btn_delete_folder = tk.Button(
+            self.folder_buttons_frame,
+            text="删除",
+            command=self.delete_selected_folder,
+            font=(UI_FONT, 9),
+            pady=4,
+            bd=0,
+            relief="flat",
+            highlightthickness=1,
+            cursor="hand2",
+        )
+
+        self.btn_new_folder.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.btn_rename_folder.grid(row=0, column=1, sticky="ew", padx=2)
+        self.btn_delete_folder.grid(row=0, column=2, sticky="ew", padx=(4, 0))
+        self._register_hover_button(self.btn_new_folder, role="secondary")
+        self._register_hover_button(self.btn_rename_folder, role="secondary")
+        self._register_hover_button(self.btn_delete_folder, role="danger_soft")
+
+        # 初始填充文件夹列表（日志加载后会刷新数量）
+        self.refresh_folder_list(keep_selection=False)
+        try:
+            self.folder_listbox.selection_clear(0, tk.END)
+            self.folder_listbox.selection_set(0)
+            self.folder_listbox.activate(0)
+        except Exception:
+            pass
+
+        # 下半部：记录操作卡片
+        self.actions_panel = tk.Frame(
+            self.side_panel_inner, padx=10, pady=8, bd=0, highlightthickness=1
+        )
+        self.actions_panel.pack(fill="x")
+
+        self.side_actions_title = tk.Label(
+            self.actions_panel,
+            text="记录操作",
+            anchor="w",
+            font=preset["title_font"],
+        )
+        self.side_actions_title.pack(fill="x", pady=(0, 4))
+
+        self.selection_context_label = tk.Label(
+            self.actions_panel,
+            text="未选择记录",
+            anchor="w",
+            justify="left",
+            wraplength=220,
+            font=(UI_FONT, 8),
+        )
+        self.selection_context_label.pack(fill="x", pady=(0, 8))
+
+        self.side_buttons_frame = tk.Frame(self.actions_panel)
+        self.side_buttons_frame.pack(fill="x")
+        self.side_buttons_frame.columnconfigure(0, weight=1)
+        self.side_buttons_frame.columnconfigure(1, weight=1)
+
+        btn_kwargs = {
+            "font": (UI_FONT, 9),
+            "pady": 5,
+            "bd": 0,
+            "relief": "flat",
+            "highlightthickness": 1,
+            "cursor": "hand2",
+        }
+        self.btn_preview_selected = tk.Button(
+            self.side_buttons_frame, text="预览", command=self.preview_selected, **btn_kwargs
+        )
+        self.btn_copy_selected = tk.Button(
+            self.side_buttons_frame, text="复制", command=self.copy_selected, **btn_kwargs
+        )
+        self.btn_toggle_pin = tk.Button(
+            self.side_buttons_frame, text="置顶选中", command=self.toggle_pin_selected, **btn_kwargs
+        )
+        self.btn_export_selected = tk.Button(
+            self.side_buttons_frame, text="导出…", command=self.export_selected_record, **btn_kwargs
+        )
+        self.btn_delete_selected = tk.Button(
+            self.side_buttons_frame, text="删除选中", command=self.delete_selected, **btn_kwargs
+        )
+
+        self.btn_preview_selected.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=(0, 6))
+        self.btn_copy_selected.grid(row=0, column=1, sticky="ew", padx=(3, 0), pady=(0, 6))
+        self.btn_toggle_pin.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=(0, 6))
+        self.btn_export_selected.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=(0, 6))
+        self.btn_delete_selected.grid(row=2, column=0, columnspan=2, sticky="ew")
+
+        for b in (
+            self.btn_preview_selected,
+            self.btn_copy_selected,
+            self.btn_toggle_pin,
+            self.btn_export_selected,
+        ):
+            self._register_hover_button(b, role="secondary")
+        self._register_hover_button(self.btn_delete_selected, role="danger_soft")
+
+        self.side_help_hint = tk.Label(
+            self.side_panel_inner,
+            text="双击预览 · Ctrl+F 搜索 · F1 快捷键",
+            anchor="w",
+            font=preset["help_font"],
+        )
+        self.side_help_hint.pack(fill="x", pady=(6, 2), padx=2)
         
         # 绑定右键菜单
         self.tree.bind("<Button-3>", self.show_context_menu)
@@ -616,10 +844,6 @@ class ClipboardLoggerApp:
         self._menu_delete_index = self.context_menu.index("end")
         self._bind_keyboard_shortcuts()
 
-        # 状态栏
-        self.statusbar = tk.Label(root, text="就绪", bd=1, relief=tk.SUNKEN, anchor="w")
-        self.statusbar.pack(side=tk.BOTTOM, fill=tk.X)
-
         # 应用初始主题
         self.apply_theme()
 
@@ -629,6 +853,7 @@ class ClipboardLoggerApp:
         # 绑定窗口事件
         root.protocol("WM_DELETE_WINDOW", self.on_closing)
         root.bind("<Unmap>", self.on_minimize)
+        root.bind("<Map>", self._on_window_restore, add="+")
         root.bind("<Configure>", self._on_root_configure_density, add="+")
 
         # 加载日志和图像缩略图
@@ -694,9 +919,11 @@ class ClipboardLoggerApp:
         self._start_background_full_dedup(reason="启动自检")
 
     def _process_event_queue(self):
+        processed = 0
         try:
             while True:
                 event = self._event_queue.get_nowait()
+                processed += 1
                 event_type = event.get("type")
 
                 if event_type == "status":
@@ -736,16 +963,11 @@ class ClipboardLoggerApp:
                 elif event_type == "monitor_error":
                     message = event.get("message", "剪贴板访问失败。")
                     self.stop_monitoring()
-                    self.status_label.config(text="监控状态：剪贴板访问错误，请重试")
+                    self._update_header_status("error")
                     messagebox.showerror("错误", message, parent=self.root)
 
                 elif event_type == "tray_show":
-                    self.root.deiconify()
-                    self.root.lift()
-                    try:
-                        self.root.focus_force()
-                    except Exception:
-                        pass
+                    self._restore_window_from_tray()
 
                 elif event_type == "tray_toggle":
                     try:
@@ -754,14 +976,10 @@ class ClipboardLoggerApp:
                         state = "normal"
 
                     if state in ("withdrawn", "iconic"):
-                        self.root.deiconify()
-                        self.root.lift()
-                        try:
-                            self.root.focus_force()
-                        except Exception:
-                            pass
+                        self._restore_window_from_tray()
                     else:
                         self.root.withdraw()
+                        self._schedule_idle_memory_trim()
 
                 elif event_type == "tray_quit":
                     self._request_quit()
@@ -772,7 +990,80 @@ class ClipboardLoggerApp:
         except queue.Empty:
             pass
         finally:
-            self.root.after(100, self._process_event_queue)
+            if processed > 0 or self._image_ingest_active or self._quit_requested:
+                self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
+            else:
+                try:
+                    hidden = self.root.state() in ("withdrawn", "iconic")
+                except Exception:
+                    hidden = False
+                cap = EVENT_POLL_IDLE_MS if hidden else 200
+                self._event_poll_interval_ms = min(cap, self._event_poll_interval_ms + 50)
+            self.root.after(self._event_poll_interval_ms, self._process_event_queue)
+
+    def _restore_window_from_tray(self):
+        self._cancel_idle_memory_trim()
+        self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+        if getattr(self, "_thumbnails_trimmed", False):
+            self._thumbnails_trimmed = False
+            self.refresh_tree_view(keep_selection=True, keep_yview=True)
+
+    def _cancel_idle_memory_trim(self):
+        after_id = getattr(self, "_memory_trim_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._memory_trim_after_id = None
+
+    def _schedule_idle_memory_trim(self):
+        self._cancel_idle_memory_trim()
+        if not hasattr(self.root, "after"):
+            return
+        try:
+            self._memory_trim_after_id = self.root.after(
+                IDLE_MEMORY_TRIM_DELAY_MS, self._trim_memory_when_hidden
+            )
+        except Exception:
+            self._memory_trim_after_id = None
+
+    def _trim_memory_when_hidden(self):
+        self._memory_trim_after_id = None
+        try:
+            if self.root.state() not in ("withdrawn", "iconic"):
+                return
+        except Exception:
+            return
+
+        had_thumbs = bool(self.thumbnail_cache)
+        if had_thumbs:
+            try:
+                for iid in self.tree.get_children():
+                    if self.tree.item(iid, "image"):
+                        self.tree.item(iid, image="")
+            except Exception:
+                pass
+            self.thumbnail_cache.clear()
+            self._thumbnails_trimmed = True
+
+        gc.collect()
+        trim_process_working_set()
+
+    def _on_window_restore(self, event=None):
+        if event is not None and event.widget != self.root:
+            return
+        self._cancel_idle_memory_trim()
+        self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
+        if getattr(self, "_thumbnails_trimmed", False):
+            self._thumbnails_trimmed = False
+            self.refresh_tree_view(keep_selection=True, keep_yview=True)
 
     def _request_quit(self):
         if self._quit_requested:
@@ -877,9 +1168,12 @@ class ClipboardLoggerApp:
     def on_minimize(self, event):
         if event.widget == self.root:
             self.root.withdraw()
+            self._schedule_idle_memory_trim()
 
     def on_closing(self):
         self.root.withdraw()
+        if hasattr(self, "_schedule_idle_memory_trim"):
+            self._schedule_idle_memory_trim()
         if not self.ui_settings.get("tray_tip_shown", False):
             self.ui_settings["tray_tip_shown"] = True
             self._save_ui_settings()
@@ -910,10 +1204,15 @@ class ClipboardLoggerApp:
     def change_theme(self, theme_name):
         if theme_name not in self.themes:
             return
+        changed = self.current_theme != theme_name
         self.current_theme = theme_name
         if hasattr(self, "theme_var"):
             self.theme_var.set(theme_name)
+        if changed and hasattr(self, "thumbnail_cache"):
+            self.thumbnail_cache.clear()
         self.apply_theme()
+        if changed and hasattr(self, "tree"):
+            self.refresh_tree_view(keep_selection=True, keep_yview=True)
         self._save_ui_settings()
 
     @staticmethod
@@ -973,7 +1272,7 @@ class ClipboardLoggerApp:
         preset = self._get_ui_preset(density)
         if preset.get("thumbnail_size"):
             self.thumbnail_size = preset["thumbnail_size"]
-        self.thumbnail_cache = {}
+        self.thumbnail_cache = OrderedDict()
 
         try:
             self.button_frame.configure(
@@ -998,9 +1297,7 @@ class ClipboardLoggerApp:
             pass
 
         for title in (
-            getattr(self, "side_search_title", None),
             getattr(self, "side_folders_title", None),
-            getattr(self, "side_help_title", None),
             getattr(self, "side_actions_title", None),
         ):
             if not title:
@@ -1011,7 +1308,7 @@ class ClipboardLoggerApp:
                 pass
 
         try:
-            self.side_help_body.configure(font=preset.get("help_font"))
+            self.side_help_hint.configure(font=preset.get("help_font"))
         except Exception:
             pass
 
@@ -1036,83 +1333,132 @@ class ClipboardLoggerApp:
             except Exception:
                 pass
 
+    def _register_hover_button(self, button, *, role="secondary"):
+        self._hover_buttons.append((button, role))
+
+        def _colors_for(cur_role):
+            theme = self.themes[self.current_theme]
+            if cur_role == "monitor":
+                bg = theme["danger_bg"] if self.is_monitoring else theme["primary_bg"]
+                hv = theme["danger_hover"] if self.is_monitoring else theme["primary_hover"]
+                return bg, hv
+            if cur_role == "danger_soft":
+                return theme["danger_soft_bg"], theme["danger_soft_hover"]
+            if cur_role == "input_ghost":
+                return theme["surface_alt"], theme["button_hover"]
+            if cur_role == "ghost":
+                return theme["surface"], theme["button_hover"]
+            return theme["button_bg"], theme["button_hover"]
+
+        def _on_enter(_event):
+            try:
+                if str(button.cget("state")) == tk.DISABLED:
+                    return
+                _, hv = _colors_for(role)
+                button.configure(bg=hv)
+            except Exception:
+                pass
+
+        def _on_leave(_event):
+            try:
+                bg, _ = _colors_for(role)
+                button.configure(bg=bg)
+            except Exception:
+                pass
+
+        button.bind("<Enter>", _on_enter, add="+")
+        button.bind("<Leave>", _on_leave, add="+")
+
     def apply_theme(self):
         theme = self.themes[self.current_theme]
         preset = self._get_ui_preset()
 
-        # Windows 的 vista 主题对 Treeview 的空白区域（fieldbackground）支持有限；
-        # 暗色主题切换到 clam，保证列表空白区域也能正确显示为暗色。
+        # 统一使用 clam 主题，确保亮/暗双主题下的 Treeview 表头、滚动条与 Combobox 完全可控
         try:
-            if self.current_theme == "dark":
-                self.style.theme_use("clam")
-            else:
-                self.style.theme_use(self._default_ttk_theme)
+            self.style.theme_use("clam")
         except Exception:
             pass
-        
+
         self.root.configure(bg=theme["bg"])
         try:
-            self.header_frame.configure(bg=theme["bg"])
-            self.header_title.configure(bg=theme["bg"], fg=theme["fg"])
-            self.header_subtitle.configure(bg=theme["bg"], fg=theme["muted_fg"])
+            self.header_frame.configure(bg=theme["surface"])
+            self.header_right.configure(bg=theme["surface"])
+            self.header_title.configure(bg=theme["surface"], fg=theme["fg"])
+            self.header_subtitle.configure(bg=theme["surface"], fg=theme["muted_fg"])
+            self.header_divider.configure(bg=theme["border_subtle"])
+            self.button_frame.configure(bg=theme["surface"])
         except Exception:
             pass
         try:
             self.main_paned.configure(bg=theme["bg"])
-        except Exception:
-            pass
-        try:
-            self.button_frame.configure(bg=theme["bg"])
-        except Exception:
-            pass
-        try:
-            self.tree_frame.configure(bg=theme["bg"])
-            self.scroll_frame.configure(bg=theme["bg"])
-            self.tree_summary_label.configure(bg=theme["status_bg"], fg=theme["status_fg"])
-            self.empty_state_label.configure(bg=theme["bg"], fg=theme["fg"])
-        except Exception:
-            pass
-        try:
             self.side_panel.configure(bg=theme["bg"])
-            self.filter_panel.configure(bg=theme["bg"])
-            self.actions_panel.configure(bg=theme["bg"])
-            self.side_buttons_frame.configure(bg=theme["bg"])
-            self.side_search_controls.configure(bg=theme["bg"])
-            self.sort_controls.configure(bg=theme["bg"])
-            self.folder_buttons_frame.configure(bg=theme["bg"])
+            self.side_panel_inner.configure(bg=theme["bg"])
+            self.side_help_hint.configure(bg=theme["bg"], fg=theme["muted_fg"])
         except Exception:
             pass
-        
-        self.status_label.configure(
-            bg=theme["bg"],
-            fg=theme["fg"]
-        )
-        
+        try:
+            self.tree_frame.configure(
+                bg=theme["surface"],
+                highlightbackground=theme["border_subtle"],
+                highlightcolor=theme["border_subtle"],
+            )
+            self.toolbar_frame.configure(bg=theme["surface"])
+            self.toolbar_divider.configure(bg=theme["border_subtle"])
+            self.side_search_controls.configure(bg=theme["surface"])
+            self.sort_controls.configure(bg=theme["surface"])
+            self.search_box_wrap.configure(
+                bg=theme["surface_alt"],
+                highlightbackground=theme["border"],
+                highlightcolor=theme["primary_bg"],
+            )
+            self.scroll_frame.configure(bg=theme["surface"])
+            self.tree_summary_label.configure(
+                bg=theme["surface_alt"], fg=theme["muted_fg"]
+            )
+            self.empty_state_label.configure(
+                bg=theme["surface"], fg=theme["muted_fg"]
+            )
+        except Exception:
+            pass
+        try:
+            for card in (self.filter_panel, self.actions_panel):
+                card.configure(
+                    bg=theme["surface"],
+                    highlightbackground=theme["border_subtle"],
+                    highlightcolor=theme["border_subtle"],
+                )
+            for inner in (
+                self.folders_header_row,
+                self.folder_buttons_frame,
+                self.side_buttons_frame,
+            ):
+                inner.configure(bg=theme["surface"])
+        except Exception:
+            pass
+
+        self._update_header_status()
         self._apply_monitor_button_style()
-        self.clear_button.configure(
-            bg=theme["button_bg"],
-            fg=theme["button_fg"],
-            activebackground=theme["button_bg"],
-            activeforeground=theme["button_fg"],
-        )
 
         for widget in (
             self.side_search_title,
             self.side_folders_title,
-            self.side_help_title,
             self.side_actions_title,
-            self.selection_context_label,
             self.sort_label,
-            self.side_help_body,
         ):
             try:
-                widget.configure(bg=theme["bg"], fg=theme["fg"])
+                widget.configure(bg=theme["surface"], fg=theme["fg"])
+            except Exception:
+                pass
+
+        for muted_widget in (self.folders_hint_label, self.selection_context_label):
+            try:
+                muted_widget.configure(bg=theme["surface"], fg=theme["muted_fg"])
             except Exception:
                 pass
 
         try:
             self.side_search_entry.configure(
-                bg=theme["text_bg"],
+                bg=theme["surface_alt"],
                 fg=theme["text_fg"],
                 insertbackground=theme["fg"],
             )
@@ -1120,85 +1466,194 @@ class ClipboardLoggerApp:
             pass
         try:
             self.chk_only_pinned.configure(
-                bg=theme["bg"],
+                bg=theme["surface"],
                 fg=theme["fg"],
-                activebackground=theme["bg"],
+                activebackground=theme["surface"],
                 activeforeground=theme["fg"],
-                selectcolor=theme["bg"],
+                selectcolor=theme["surface_alt"],
             )
         except Exception:
             pass
 
         try:
             self.folder_listbox.configure(
-                bg=theme["text_bg"],
+                bg=theme["surface_alt"],
                 fg=theme["text_fg"],
-                selectbackground=theme["button_bg"],
-                selectforeground=theme["button_fg"],
-                highlightbackground=theme["bg"],
-                relief="solid",
-                bd=1,
+                selectbackground=theme["select_bg"],
+                selectforeground=theme["select_fg"],
+                highlightbackground=theme["border_subtle"],
+                highlightcolor=theme["primary_bg"],
             )
         except Exception:
             pass
 
+        # 分角色统一样式：次级按钮 / 柔红危险按钮 / 轻量幽灵按钮
         for btn in (
-            self.btn_clear_search,
             self.btn_new_folder,
             self.btn_rename_folder,
-            self.btn_delete_folder,
             self.btn_preview_selected,
             self.btn_copy_selected,
             self.btn_toggle_pin,
-            self.btn_delete_selected,
             self.btn_export_selected,
-            self.btn_open_images_dir,
-            self.btn_open_log_file,
-            self.btn_scroll_top,
-            self.btn_scroll_bottom,
-            self.sort_menu,
         ):
             try:
                 btn.configure(
                     bg=theme["button_bg"],
                     fg=theme["button_fg"],
-                    activebackground=theme["button_bg"],
+                    activebackground=theme["button_hover"],
                     activeforeground=theme["button_fg"],
+                    disabledforeground=theme["button_disabled_fg"],
+                    highlightbackground=theme["border"],
+                    highlightcolor=theme["primary_bg"],
                 )
             except Exception:
                 pass
-        
-        # 使用ttk样式设置Treeview
-        self.style.configure("Treeview", 
+
+        for btn in (self.clear_button, self.btn_delete_folder, self.btn_delete_selected):
+            try:
+                btn.configure(
+                    bg=theme["danger_soft_bg"],
+                    fg=theme["danger_soft_fg"],
+                    activebackground=theme["danger_soft_hover"],
+                    activeforeground=theme["danger_soft_fg"],
+                    disabledforeground=theme["button_disabled_fg"],
+                    highlightbackground=theme["border_subtle"],
+                    highlightcolor=theme["danger_bg"],
+                )
+            except Exception:
+                pass
+
+        for btn in (self.btn_scroll_top, self.btn_scroll_bottom):
+            try:
+                btn.configure(
+                    bg=theme["surface"],
+                    fg=theme["muted_fg"],
+                    activebackground=theme["button_hover"],
+                    activeforeground=theme["fg"],
+                )
+            except Exception:
+                pass
+
+        try:
+            self.btn_clear_search.configure(
+                bg=theme["surface_alt"],
+                fg=theme["muted_fg"],
+                activebackground=theme["button_hover"],
+                activeforeground=theme["fg"],
+                disabledforeground=theme["border"],
+            )
+        except Exception:
+            pass
+
+        # ttk Combobox & 下拉弹窗配色
+        try:
+            self.style.configure(
+                "TCombobox",
+                fieldbackground=theme["surface_alt"],
+                background=theme["button_bg"],
+                foreground=theme["text_fg"],
+                arrowcolor=theme["muted_fg"],
+                bordercolor=theme["border"],
+                lightcolor=theme["border"],
+                darkcolor=theme["border"],
+                padding=(6, 3),
+            )
+            self.style.map(
+                "TCombobox",
+                fieldbackground=[("readonly", theme["surface_alt"])],
+                foreground=[("readonly", theme["text_fg"])],
+                selectbackground=[("readonly", theme["surface_alt"])],
+                selectforeground=[("readonly", theme["text_fg"])],
+            )
+            self.root.option_add("*TCombobox*Listbox*Background", theme["surface"])
+            self.root.option_add("*TCombobox*Listbox*Foreground", theme["text_fg"])
+            self.root.option_add("*TCombobox*Listbox*selectBackground", theme["select_bg"])
+            self.root.option_add("*TCombobox*Listbox*selectForeground", theme["select_fg"])
+        except Exception:
+            pass
+
+        # ttk 滚动条配色
+        try:
+            self.style.configure(
+                "Vertical.TScrollbar",
+                background=theme["scroll_thumb"],
+                troughcolor=theme["scroll_trough"],
+                bordercolor=theme["scroll_trough"],
+                lightcolor=theme["scroll_trough"],
+                darkcolor=theme["scroll_trough"],
+                arrowcolor=theme["muted_fg"],
+                relief="flat",
+            )
+            self.style.map(
+                "Vertical.TScrollbar",
+                background=[("active", theme["scroll_thumb_hover"])],
+            )
+            self.style.configure(
+                "Horizontal.TScrollbar",
+                background=theme["scroll_thumb"],
+                troughcolor=theme["scroll_trough"],
+                bordercolor=theme["scroll_trough"],
+                lightcolor=theme["scroll_trough"],
+                darkcolor=theme["scroll_trough"],
+                arrowcolor=theme["muted_fg"],
+                relief="flat",
+            )
+        except Exception:
+            pass
+
+        # Treeview 与表头配色（斑马纹 + 柔和蓝选中 + 暖琥珀置顶）
+        self.style.configure(
+            "Treeview",
             rowheight=self._get_tree_rowheight(),
-            background=theme["text_bg"],
+            background=theme["surface"],
             foreground=theme["text_fg"],
-            fieldbackground=theme["text_bg"],
+            fieldbackground=theme["surface"],
+            bordercolor=theme["surface"],
+            lightcolor=theme["surface"],
+            darkcolor=theme["surface"],
+            borderwidth=0,
             font=preset.get("tree_font"),
         )
-        self.style.map("Treeview",
-            background=[('selected', theme["button_bg"])],
-            foreground=[('selected', theme["button_fg"])]
+        self.style.map(
+            "Treeview",
+            background=[("selected", theme["select_bg"])],
+            foreground=[("selected", theme["select_fg"])],
         )
 
         try:
-            pinned_bg = "#fff4cc" if self.current_theme == "light" else "#2f3b52"
-            self.tree.tag_configure("pinned", background=pinned_bg, foreground=theme["text_fg"])
+            self.tree.tag_configure(
+                "even", background=theme["surface"], foreground=theme["text_fg"]
+            )
+            self.tree.tag_configure(
+                "odd", background=theme["surface_alt"], foreground=theme["text_fg"]
+            )
+            self.tree.tag_configure(
+                "pinned", background=theme["pinned_bg"], foreground=theme["pinned_fg"]
+            )
         except Exception:
             pass
 
         self.style.configure(
             "Treeview.Heading",
-            background=theme["button_bg"],
-            foreground=theme["button_fg"],
+            background=theme["heading_bg"],
+            foreground=theme["heading_fg"],
+            bordercolor=theme["border_subtle"],
+            lightcolor=theme["heading_bg"],
+            darkcolor=theme["border_subtle"],
+            relief="flat",
             font=preset.get("heading_font"),
             padding=preset.get("heading_padding"),
         )
-
-        self.statusbar.configure(
-            bg=theme["status_bg"],
-            fg=theme["status_fg"]
+        self.style.map(
+            "Treeview.Heading",
+            background=[("active", theme["button_hover"])],
         )
+
+        try:
+            self.statusbar_divider.configure(bg=theme["border_subtle"])
+            self.statusbar.configure(bg=theme["status_bg"], fg=theme["status_fg"])
+        except Exception:
+            pass
 
     def _apply_monitor_button_style(self):
         """让唯一主操作始终具备明确的开始/停止视觉语义。"""
@@ -1212,6 +1667,53 @@ class ClipboardLoggerApp:
             activeforeground="#ffffff",
         )
 
+    def _update_header_status(self, state=None):
+        """刷新顶部状态胶囊徽标：柔色胶囊底 + 彩色圆点 + 状态文字 · 记录数。"""
+        if state is not None:
+            self._monitor_state = state
+        state = getattr(self, "_monitor_state", "idle")
+        theme = self.themes[self.current_theme]
+        mapping = {
+            "idle": (
+                theme.get("pill_idle_bg", theme["bg"]),
+                theme["muted_fg"],
+                theme.get("pill_idle_fg", theme["muted_fg"]),
+                "未启动",
+            ),
+            "running": (
+                theme.get("pill_run_bg", theme["bg"]),
+                theme.get("pill_run_dot", "#22c55e"),
+                theme.get("pill_run_fg", theme["fg"]),
+                "监控中",
+            ),
+            "stopped": (
+                theme.get("pill_idle_bg", theme["bg"]),
+                theme["muted_fg"],
+                theme.get("pill_idle_fg", theme["muted_fg"]),
+                "已停止",
+            ),
+            "error": (
+                theme.get("pill_err_bg", theme["bg"]),
+                theme["danger_bg"],
+                theme.get("pill_err_fg", theme["danger_bg"]),
+                "剪贴板错误",
+            ),
+        }
+        pill_bg, dot_color, text_fg, label = mapping.get(state, mapping["idle"])
+        count = len(getattr(self, "clipboard_history", None) or [])
+        try:
+            self.status_pill.configure(
+                bg=pill_bg,
+                highlightbackground=theme.get("border_subtle", pill_bg),
+                highlightcolor=theme.get("border_subtle", pill_bg),
+            )
+            self.status_dot.configure(bg=pill_bg, fg=dot_color)
+            self.status_label.configure(
+                bg=pill_bg, fg=text_fg, text=f"{label} · 共 {count} 条"
+            )
+        except Exception:
+            pass
+
     def toggle_monitoring(self):
         if not self.is_monitoring:
             self.start_monitoring()
@@ -1223,10 +1725,13 @@ class ClipboardLoggerApp:
             return
         self.previous_content = None
         self.previous_image_hash = None
+        self._last_clipboard_seq = get_clipboard_sequence_number()
+        self._monitor_stop_event.clear()
         self.is_monitoring = True
         self.toggle_button.config(text="■ 停止监控")
         self._apply_monitor_button_style()
-        self.status_label.config(text="监控状态：正在监控")
+        self._update_header_status("running")
+        self.statusbar.config(text=self._render_status_text("监控中（低功耗监听剪贴板变化）"))
         self.monitoring_thread = threading.Thread(target=self._monitor_clipboard, daemon=True)
         self.monitoring_thread.start()
         self._start_background_full_dedup(reason="开始监控自检")
@@ -1235,17 +1740,30 @@ class ClipboardLoggerApp:
         if not self.is_monitoring:
             return
         self.is_monitoring = False
+        self._monitor_stop_event.set()
         self.toggle_button.config(text="▶ 开始监控")
         self._apply_monitor_button_style()
-        self.status_label.config(text="监控状态：已停止")
+        self._update_header_status("stopped")
+        self.statusbar.config(text=self._render_status_text("已停止监控"))
         if not self._quit_requested:
             self._start_background_full_dedup(reason="停止监控自检")
 
     def _monitor_clipboard(self):
         consecutive_errors = 0  # 连续错误计数
 
-        while self.is_monitoring:
+        while self.is_monitoring and not self._monitor_stop_event.is_set():
             try:
+                # Windows 零开销快速路径：仅当系统剪贴板序号变化时才打开剪贴板读取内容
+                seq = get_clipboard_sequence_number()
+                if seq is not None and seq != 0:
+                    if self._last_clipboard_seq is None:
+                        self._last_clipboard_seq = seq
+                        self._monitor_stop_event.wait(CLIPBOARD_POLL_INTERVAL_SECONDS)
+                        continue
+                    if seq == self._last_clipboard_seq:
+                        self._monitor_stop_event.wait(CLIPBOARD_POLL_INTERVAL_SECONDS)
+                        continue
+
                 # 首先尝试检查图片
                 image_data = None
                 if HAS_WIN32CLIPBOARD:
@@ -1259,10 +1777,9 @@ class ClipboardLoggerApp:
                         self.previous_image_hash = img_hash
                         self._enqueue_event("new_image", image_data=image_data)
                         self._enqueue_event("status", text=f"最后更新: {timestamp} (图片)")
-                    else:
-                        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        self._enqueue_event("status", text=f"最后检查时间: {timestamp} (图片未更改)")
-                    consecutive_errors = 0  # 成功后重置计数
+                    if seq is not None and seq != 0:
+                        self._last_clipboard_seq = seq
+                    consecutive_errors = 0
                 else:
                     # 如果剪贴板中没有图片，检查文本
                     current_content = pyperclip.paste()
@@ -1271,22 +1788,28 @@ class ClipboardLoggerApp:
                         self.previous_content = current_content
                         self._enqueue_event("new_text", content=current_content)
                         self._enqueue_event("status", text=f"最后更新: {timestamp}")
-                    else:
-                        if self.previous_content is None:
+                    elif self.previous_content is None:
+                        if seq is not None and seq != 0:
+                            # 序号已变化说明是启动后的新复制内容，立即记录
+                            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             self.previous_content = current_content
-                        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        self._enqueue_event("status", text=f"最后检查时间: {timestamp} (内容未更改)")
-                    consecutive_errors = 0  # 成功后重置计数
-            except pyperclip.PyperclipException as e:
+                            self._enqueue_event("new_text", content=current_content)
+                            self._enqueue_event("status", text=f"最后更新: {timestamp}")
+                        else:
+                            self.previous_content = current_content
+                    if seq is not None and seq != 0:
+                        self._last_clipboard_seq = seq
+                    consecutive_errors = 0
+            except pyperclip.PyperclipException:
                 consecutive_errors += 1
-                # 静默处理：只在状态栏提示，不停止监控
+                # 静默处理：只在状态栏提示，不停止监控（不推进 seq 以便下次重试）
                 timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 self._enqueue_event("status", text=f"{timestamp} 剪贴板忙，等待中... (已跳过{consecutive_errors}次)")
-            except Exception as e:
+            except Exception:
                 consecutive_errors += 1
                 timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 self._enqueue_event("status", text=f"{timestamp} 剪贴板忙，等待中...")
-            time.sleep(1)
+            self._monitor_stop_event.wait(CLIPBOARD_POLL_INTERVAL_SECONDS)
     
     def _get_clipboard_image(self):
         """从剪贴板获取图片，包含重试机制"""
@@ -1337,6 +1860,7 @@ class ClipboardLoggerApp:
             uuid_fn=lambda: str(uuid.uuid4()),
         )
         self.clipboard_history = result.history
+        self._rebuild_record_index()
         self.refresh_folder_list(keep_selection=True)
         self.refresh_tree_view(keep_selection=False, keep_yview=True)
         self._bump_history_revision()
@@ -1383,6 +1907,20 @@ class ClipboardLoggerApp:
         # 保留占位：右侧面板未来可在这里做自适应布局
         return
 
+    def _rebuild_folder_index(self):
+        self._folder_name_by_id = {
+            folder.get("id"): (folder.get("name") or None)
+            for folder in getattr(self, "folders", [])
+            if isinstance(folder, dict) and folder.get("id")
+        }
+
+    def _rebuild_record_index(self):
+        self._record_by_id = {
+            record.get("id"): record
+            for record in getattr(self, "clipboard_history", [])
+            if isinstance(record, dict) and record.get("id")
+        }
+
     def load_folders(self):
         """加载并迁移文件夹配置。"""
         try:
@@ -1397,6 +1935,7 @@ class ClipboardLoggerApp:
             self.folders = folder_store.default_folders(
                 uuid_fn=lambda: str(uuid.uuid4()),
             )
+        self._rebuild_folder_index()
 
     def save_folders(self):
         try:
@@ -1408,6 +1947,9 @@ class ClipboardLoggerApp:
     def get_folder_name(self, folder_id):
         if not folder_id:
             return None
+        cache = getattr(self, "_folder_name_by_id", None)
+        if isinstance(cache, dict) and len(cache) == len(getattr(self, "folders", [])):
+            return cache.get(folder_id)
         for folder in self.folders:
             if folder.get("id") == folder_id:
                 return folder.get("name") or None
@@ -1515,6 +2057,7 @@ class ClipboardLoggerApp:
 
         folder = {"id": str(uuid.uuid4()), "name": name}
         self.folders.append(folder)
+        self._rebuild_folder_index()
         self.save_folders()
         self.refresh_folder_list(keep_selection=True)
 
@@ -1541,6 +2084,7 @@ class ClipboardLoggerApp:
             if folder.get("id") == folder_id:
                 folder["name"] = new_name
                 break
+        self._rebuild_folder_index()
         self.save_folders()
         self.refresh_folder_list(keep_selection=True)
         self.refresh_tree_view(keep_selection=True, keep_yview=True)
@@ -1569,6 +2113,7 @@ class ClipboardLoggerApp:
             return
 
         self.folders = [f for f in self.folders if f.get("id") != folder_id]
+        self._rebuild_folder_index()
         for record in self.clipboard_history:
             if record.get("folder_id") == folder_id:
                 record["folder_id"] = None
@@ -1671,15 +2216,20 @@ class ClipboardLoggerApp:
         return query in haystack
 
     def _iter_records_in_view_order(self):
-        pinned = [r for r in self.clipboard_history if r.get("pinned")]
-        others = [r for r in self.clipboard_history if not r.get("pinned")]
+        pinned = []
+        others = []
+        for idx, record in enumerate(self.clipboard_history):
+            if record.get("pinned"):
+                pinned.append((idx, record))
+            else:
+                others.append((idx, record))
         sort_mode = self.sort_var.get() if hasattr(self, "sort_var") else "置顶优先"
         if sort_mode in {"最新优先", "最早优先"}:
             reverse = sort_mode == "最新优先"
-            key = lambda record: str(record.get("timestamp", ""))
-            pinned = sorted(pinned, key=key, reverse=reverse)
-            others = sorted(others, key=key, reverse=reverse)
-        return pinned + others
+            key = lambda item: (str(item[1].get("timestamp", "")), item[0])
+            pinned.sort(key=key, reverse=reverse)
+            others.sort(key=key, reverse=reverse)
+        return [item[1] for item in pinned] + [item[1] for item in others]
 
     def _format_record_display_text(self, record, *, image_exists=None):
         prefix_parts = []
@@ -1713,18 +2263,22 @@ class ClipboardLoggerApp:
             logger.warning("拒绝访问不安全的图片路径: %s", filename)
             return None
 
-    def _insert_record_row(self, record):
+    def _insert_record_row(self, record, *, check_visible=True, row_index=0):
         if not record:
             return
         record_id = record.get("id")
         if not record_id:
             return
 
-        query = self._get_filter_query()
-        if not self._is_record_visible(record, query=query):
-            return
+        if check_visible:
+            query = self._get_filter_query()
+            if not self._is_record_visible(record, query=query):
+                return
 
-        tags = ("pinned",) if record.get("pinned") else ()
+        if record.get("pinned"):
+            tags = ("pinned",)
+        else:
+            tags = ("even",) if row_index % 2 == 0 else ("odd",)
         timestamp = record.get("timestamp", "")
         record_type = record.get("type", "text")
         type_label = self._format_record_type(record)
@@ -1806,6 +2360,7 @@ class ClipboardLoggerApp:
         self.clear_button.configure(
             state=(tk.NORMAL if total_count else tk.DISABLED)
         )
+        self._update_header_status()
 
         if visible_count:
             self.empty_state_label.place_forget()
@@ -1856,8 +2411,8 @@ class ClipboardLoggerApp:
             for record in self._iter_records_in_view_order()
             if self._is_record_visible(record, query=query)
         ]
-        for record in visible_records:
-            self._insert_record_row(record)
+        for idx, record in enumerate(visible_records):
+            self._insert_record_row(record, check_visible=False, row_index=idx)
 
         existing_selected = [rid for rid in selected_ids if self.tree.exists(rid)]
         if existing_selected:
@@ -2046,10 +2601,20 @@ class ClipboardLoggerApp:
                 return
             self._drag_state["active"] = True
             try:
+                theme = self.themes[self.current_theme]
                 ghost = tk.Toplevel(self.root)
                 ghost.overrideredirect(True)
                 ghost.attributes("-topmost", True)
-                label = tk.Label(ghost, text="拖动到右侧文件夹以归类", padx=8, pady=4)
+                ghost.configure(bg=theme["primary_bg"])
+                label = tk.Label(
+                    ghost,
+                    text="拖动到右侧文件夹以归类",
+                    padx=10,
+                    pady=5,
+                    bg=theme["primary_bg"],
+                    fg="#ffffff",
+                    font=(UI_FONT, 9, "bold"),
+                )
                 label.pack()
                 self._drag_state["ghost"] = ghost
             except Exception:
@@ -2279,6 +2844,11 @@ class ClipboardLoggerApp:
         except Exception:
             pass
         self.refresh_folder_list(keep_selection=True)
+        try:
+            visible_count = len(self.tree.get_children())
+        except Exception:
+            visible_count = len(self.clipboard_history)
+        self._update_tree_overview(visible_count)
         self._update_pin_ui()
 
     def show_content_preview(self, event):
@@ -2308,164 +2878,342 @@ class ClipboardLoggerApp:
             self.preview_text(record)
     
     def preview_image(self, record):
-        """预览图片记录"""
-        img_filename = record['content']
+        """预览图片记录（支持自适应缩放/100%原图切换、滚轮缩放、主题适配与关闭释放内存）。"""
+        img_filename = record["content"]
         img_path = self._resolve_image_path(img_filename)
-        
+
         if not img_path or not os.path.exists(img_path):
             messagebox.showerror("错误", f"图片文件未找到: {img_path}", parent=self.root)
             return
-            
-        # 创建预览窗口
+
+        theme = self.themes[self.current_theme]
         preview_window = tk.Toplevel(self.root)
-        preview_window.title("图片预览")
-        preview_window.geometry("600x500")
-        
-        # 确保窗口支持调整大小和最大化
+        preview_window.title(f"图片预览 - {img_filename}")
+        preview_window.geometry("760x560")
+        preview_window.minsize(420, 320)
         preview_window.resizable(True, True)
-        
-        # 在Windows系统上，明确设置窗口样式以显示最大化按钮
-        if os.name == 'nt':
+        preview_window.configure(bg=theme["bg"])
+
+        if os.name == "nt":
             try:
                 import ctypes
+
                 hwnd = ctypes.windll.user32.GetParent(preview_window.winfo_id())
-                style = ctypes.windll.user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+                style = ctypes.windll.user32.GetWindowLongW(hwnd, -16)
                 style |= 0x00010000  # WS_MAXIMIZEBOX
                 ctypes.windll.user32.SetWindowLongW(hwnd, -16, style)
-            except Exception as e:
-                print(f"设置窗口最大化按钮失败: {e}")
-        
-        # 设置预览窗口图标
+            except Exception:
+                pass
+
         try:
             preview_window.iconbitmap(self.icon_path)
-            if hasattr(self, 'icon_photo'):
+            if hasattr(self, "icon_photo"):
                 preview_window.iconphoto(True, self.icon_photo)
-        except Exception as e:
-            print(f"设置预览窗口图标失败: {e}")
-        
-        # 创建滚动视图以支持大图片
-        canvas = tk.Canvas(preview_window)
-        scrollbar_y = ttk.Scrollbar(preview_window, orient="vertical", command=canvas.yview)
-        scrollbar_x = ttk.Scrollbar(preview_window, orient="horizontal", command=canvas.xview)
-        
-        # 配置画布滚动
+        except Exception:
+            pass
+
+        # 先固定底部操作栏，避免被画布挤压错位
+        divider = tk.Frame(preview_window, height=1, bg=theme["border_subtle"])
+        divider.pack(side="bottom", fill="x")
+
+        button_frame = tk.Frame(preview_window, bg=theme["surface"], padx=12, pady=10)
+        button_frame.pack(side="bottom", fill="x")
+
+        # 画布容器
+        canvas_frame = tk.Frame(preview_window, bg=theme["bg"])
+        canvas_frame.pack(side="top", fill="both", expand=True)
+
+        canvas = tk.Canvas(
+            canvas_frame, bg=theme["bg"], bd=0, highlightthickness=0
+        )
+        scrollbar_y = ttk.Scrollbar(canvas_frame, orient="vertical", command=canvas.yview)
+        scrollbar_x = ttk.Scrollbar(canvas_frame, orient="horizontal", command=canvas.xview)
         canvas.configure(yscrollcommand=scrollbar_y.set, xscrollcommand=scrollbar_x.set)
-        canvas.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        
-        # 放置滚动条和画布
+
         scrollbar_y.pack(side="right", fill="y")
         scrollbar_x.pack(side="bottom", fill="x")
         canvas.pack(side="left", fill="both", expand=True)
-        
-        # 加载图片
+
         try:
             with Image.open(img_path) as image:
-                image_copy = image.copy()
-            # 获取图片尺寸
-            img_width, img_height = image_copy.size
-            
-            # 创建PhotoImage
-            photo = ImageTk.PhotoImage(image_copy)
-            
-            # 在画布上显示图片
-            canvas.create_image(0, 0, image=photo, anchor="nw")
-            # 设置滚动区域为图片大小
-            canvas.config(scrollregion=(0, 0, img_width, img_height))
-            
-            # 需要保留对PhotoImage的引用，否则会被垃圾回收
-            canvas.image = photo
-            
-            # 创建按钮框架
-            button_frame = tk.Frame(preview_window)
-            button_frame.pack(fill=tk.X, padx=10, pady=10)
-            
-            # 复制按钮
+                source_image = image.copy()
+            img_width, img_height = source_image.size
+            state = {"mode": "fit", "scale": 1.0, "source": source_image, "item": None}
+
+            info_label = tk.Label(
+                button_frame,
+                text=f"{img_width} × {img_height}",
+                bg=theme["surface"],
+                fg=theme["muted_fg"],
+                font=(UI_FONT, 9),
+            )
+            info_label.pack(side="left", padx=(0, 12))
+
+            def _render_image():
+                src = state.get("source")
+                if src is None:
+                    return
+                cw = max(200, canvas.winfo_width() or 720)
+                ch = max(160, canvas.winfo_height() or 480)
+                if state["mode"] == "fit":
+                    scale = min(1.0, (cw - 24) / max(1, img_width), (ch - 24) / max(1, img_height))
+                    state["scale"] = scale
+                else:
+                    scale = state["scale"]
+
+                target_w = max(1, round(img_width * scale))
+                target_h = max(1, round(img_height * scale))
+                if target_w == img_width and target_h == img_height:
+                    display_img = src
+                else:
+                    resampling = getattr(Image, "Resampling", Image).LANCZOS
+                    display_img = src.resize((target_w, target_h), resampling)
+
+                photo = ImageTk.PhotoImage(display_img)
+                canvas.delete("all")
+                ox = max(0, (cw - target_w) // 2)
+                oy = max(0, (ch - target_h) // 2)
+                canvas.create_image(ox, oy, image=photo, anchor="nw")
+                canvas.configure(scrollregion=(0, 0, max(cw, target_w), max(ch, target_h)))
+                canvas.image = photo
+                pct = round(scale * 100)
+                mode_label = "适应窗口" if state["mode"] == "fit" else f"{pct}%"
+                info_label.configure(text=f"{img_width} × {img_height}  ·  {mode_label}")
+                toggle_fit_btn.configure(
+                    text="100% 原图" if state["mode"] == "fit" else "适应窗口"
+                )
+
+            def _toggle_fit():
+                if state["mode"] == "fit":
+                    state["mode"] = "custom"
+                    state["scale"] = 1.0
+                else:
+                    state["mode"] = "fit"
+                _render_image()
+
+            def _on_wheel(event):
+                if getattr(event, "state", 0) & 0x0004:  # Ctrl + 滚轮缩放
+                    factor = 1.15 if event.delta > 0 else (1 / 1.15)
+                    state["mode"] = "custom"
+                    state["scale"] = min(4.0, max(0.1, state["scale"] * factor))
+                    _render_image()
+                    return "break"
+                return None
+
+            resize_job = {"id": None}
+
+            def _on_canvas_configure(_event):
+                if state["mode"] != "fit":
+                    return
+                if resize_job["id"] is not None:
+                    try:
+                        preview_window.after_cancel(resize_job["id"])
+                    except Exception:
+                        pass
+                resize_job["id"] = preview_window.after(80, _render_image)
+
+            def _on_destroy(event):
+                if event.widget == preview_window:
+                    canvas.image = None
+                    state["source"] = None
+
+            canvas.bind("<Configure>", _on_canvas_configure)
+            canvas.bind("<MouseWheel>", _on_wheel)
+            preview_window.bind("<Destroy>", _on_destroy)
+            preview_window.bind("<Escape>", lambda _e: preview_window.destroy())
+
             copy_button = tk.Button(
                 button_frame,
                 text="复制到剪贴板",
-                command=lambda: self.copy_image_to_clipboard(img_path, preview_window)
+                command=lambda: self.copy_image_to_clipboard(img_path, preview_window),
+                bg=theme["primary_bg"],
+                fg="#ffffff",
+                activebackground=theme["primary_hover"],
+                activeforeground="#ffffff",
+                font=(UI_FONT, 9, "bold"),
+                padx=12,
+                pady=5,
+                bd=0,
+                relief="flat",
+                cursor="hand2",
             )
-            copy_button.pack(side=tk.LEFT)
-            
-            # 关闭按钮
-            close_button = tk.Button(button_frame, text="关闭", command=preview_window.destroy)
-            close_button.pack(side=tk.RIGHT)
-            
+            copy_button.pack(side="left")
+
+            toggle_fit_btn = tk.Button(
+                button_frame,
+                text="100% 原图",
+                command=_toggle_fit,
+                bg=theme["button_bg"],
+                fg=theme["button_fg"],
+                activebackground=theme["button_hover"],
+                activeforeground=theme["button_fg"],
+                font=(UI_FONT, 9),
+                padx=10,
+                pady=5,
+                bd=0,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=theme["border"],
+                cursor="hand2",
+            )
+            toggle_fit_btn.pack(side="left", padx=(8, 0))
+
+            close_button = tk.Button(
+                button_frame,
+                text="关闭",
+                command=preview_window.destroy,
+                bg=theme["button_bg"],
+                fg=theme["button_fg"],
+                activebackground=theme["button_hover"],
+                activeforeground=theme["button_fg"],
+                font=(UI_FONT, 9),
+                padx=12,
+                pady=5,
+                bd=0,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=theme["border"],
+                cursor="hand2",
+            )
+            close_button.pack(side="right")
+
+            preview_window.after(20, _render_image)
+
         except Exception as e:
             messagebox.showerror("错误", f"无法加载图片: {e}", parent=preview_window)
-    
+
     def preview_text(self, record):
-        """预览文本记录"""
-        content = record['content']
-        
-        # 创建预览窗口
+        """预览文本记录（完整主题适配、字数统计与快捷键关闭）。"""
+        content = record["content"]
+        theme = self.themes[self.current_theme]
+
         preview_window = tk.Toplevel(self.root)
         preview_window.title("内容预览")
-        preview_window.geometry("500x400")
-        
-        # 确保窗口支持调整大小和最大化
+        preview_window.geometry("620x460")
+        preview_window.minsize(400, 280)
         preview_window.resizable(True, True)
-        
-        # 在Windows系统上，明确设置窗口样式以显示最大化按钮
-        if os.name == 'nt':
+        preview_window.configure(bg=theme["bg"])
+
+        if os.name == "nt":
             try:
                 import ctypes
-                # 获取窗口句柄
+
                 hwnd = ctypes.windll.user32.GetParent(preview_window.winfo_id())
-                # 设置窗口样式 - 添加最大化按钮
-                style = ctypes.windll.user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+                style = ctypes.windll.user32.GetWindowLongW(hwnd, -16)
                 style |= 0x00010000  # WS_MAXIMIZEBOX
                 ctypes.windll.user32.SetWindowLongW(hwnd, -16, style)
-            except Exception as e:
-                print(f"设置窗口最大化按钮失败: {e}")
-        
-        # 设置预览窗口图标
+            except Exception:
+                pass
+
         try:
             preview_window.iconbitmap(self.icon_path)
-            # 使用iconphoto设置预览窗口图标
-            if hasattr(self, 'icon_photo'):
+            if hasattr(self, "icon_photo"):
                 preview_window.iconphoto(True, self.icon_photo)
-        except Exception as e:
-            print(f"设置预览窗口图标失败: {e}")
-        
-        # 创建文本框
-        text_widget = scrolledtext.ScrolledText(preview_window, wrap=tk.WORD)
-        text_widget.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
-        # 显示内容
-        text_widget.insert(tk.END, content)
-        
-        # 创建按钮框架
-        button_frame = tk.Frame(preview_window)
-        button_frame.pack(fill=tk.X, padx=10, pady=10)
-        
-        # 复制按钮
-        copy_button = tk.Button(
-            button_frame, 
-            text="复制到剪贴板", 
-            command=lambda: self.copy_to_clipboard(text_widget.get("1.0", tk.END).strip(), preview_window)
+        except Exception:
+            pass
+
+        divider = tk.Frame(preview_window, height=1, bg=theme["border_subtle"])
+        divider.pack(side="bottom", fill="x")
+
+        button_frame = tk.Frame(preview_window, bg=theme["surface"], padx=12, pady=10)
+        button_frame.pack(side="bottom", fill="x")
+
+        text_frame = tk.Frame(
+            preview_window,
+            bg=theme["surface"],
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=theme["border_subtle"],
         )
-        copy_button.pack(side=tk.LEFT)
-        
-        # 保存编辑后的内容按钮
+        text_frame.pack(side="top", fill="both", expand=True, padx=12, pady=12)
+
+        text_widget = scrolledtext.ScrolledText(
+            text_frame,
+            wrap=tk.WORD,
+            font=(UI_FONT, 10),
+            bd=0,
+            relief="flat",
+            padx=10,
+            pady=8,
+            bg=theme["text_bg"],
+            fg=theme["text_fg"],
+            insertbackground=theme["fg"],
+            selectbackground=theme["select_bg"],
+            selectforeground=theme["select_fg"],
+        )
+        text_widget.pack(fill=tk.BOTH, expand=True)
+        text_widget.insert(tk.END, content)
+
+        line_count = content.count("\n") + 1 if content else 0
+        meta_label = tk.Label(
+            button_frame,
+            text=f"{len(content)} 字符 · {line_count} 行",
+            bg=theme["surface"],
+            fg=theme["muted_fg"],
+            font=(UI_FONT, 9),
+        )
+        meta_label.pack(side="left", padx=(0, 12))
+
+        copy_button = tk.Button(
+            button_frame,
+            text="复制到剪贴板",
+            command=lambda: self.copy_to_clipboard(
+                text_widget.get("1.0", tk.END).strip(), preview_window
+            ),
+            bg=theme["primary_bg"],
+            fg="#ffffff",
+            activebackground=theme["primary_hover"],
+            activeforeground="#ffffff",
+            font=(UI_FONT, 9, "bold"),
+            padx=12,
+            pady=5,
+            bd=0,
+            relief="flat",
+            cursor="hand2",
+        )
+        copy_button.pack(side="left")
+
         save_button = tk.Button(
             button_frame,
             text="保存为新记录",
-            command=lambda: self.save_edited_content(text_widget.get("1.0", tk.END).strip(), preview_window)
+            command=lambda: self.save_edited_content(
+                text_widget.get("1.0", tk.END).strip(), preview_window
+            ),
+            bg=theme["button_bg"],
+            fg=theme["button_fg"],
+            activebackground=theme["button_hover"],
+            activeforeground=theme["button_fg"],
+            font=(UI_FONT, 9),
+            padx=10,
+            pady=5,
+            bd=0,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=theme["border"],
+            cursor="hand2",
         )
-        save_button.pack(side=tk.LEFT, padx=5)
-        
-        # 关闭按钮
-        close_button = tk.Button(button_frame, text="关闭", command=preview_window.destroy)
-        close_button.pack(side=tk.RIGHT)
-        
-        # 应用当前主题
-        theme = self.themes[self.current_theme]
-        text_widget.config(
-            bg=theme["text_bg"],
-            fg=theme["text_fg"],
-            insertbackground=theme["fg"]  # 设置光标颜色与前景色相同
+        save_button.pack(side="left", padx=(8, 0))
+
+        close_button = tk.Button(
+            button_frame,
+            text="关闭",
+            command=preview_window.destroy,
+            bg=theme["button_bg"],
+            fg=theme["button_fg"],
+            activebackground=theme["button_hover"],
+            activeforeground=theme["button_fg"],
+            font=(UI_FONT, 9),
+            padx=12,
+            pady=5,
+            bd=0,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=theme["border"],
+            cursor="hand2",
         )
+        close_button.pack(side="right")
+
+        preview_window.bind("<Escape>", lambda _e: preview_window.destroy())
 
     def copy_selected(self):
         """复制选中记录的内容到剪贴板"""
@@ -2544,6 +3292,13 @@ class ClipboardLoggerApp:
             )
     
     def get_record_by_id(self, record_id):
+        if not record_id:
+            return None
+        index = getattr(self, "_record_by_id", None)
+        if isinstance(index, dict) and len(index) == len(getattr(self, "clipboard_history", [])):
+            rec = index.get(record_id)
+            if rec is not None:
+                return rec
         for record in self.clipboard_history:
             if record.get("id") == record_id:
                 return record
@@ -2561,6 +3316,8 @@ class ClipboardLoggerApp:
         # 从历史记录中删除
         self.clipboard_history = [record for record in self.clipboard_history 
                                 if record.get("id") != record_id]
+        if hasattr(self, "_record_by_id"):
+            self._record_by_id.pop(record_id, None)
         # 保存到文件
         self._bump_history_revision()
         self.save_log()
@@ -2592,6 +3349,8 @@ class ClipboardLoggerApp:
                 uuid_fn=lambda: str(uuid.uuid4()),
             )
             self.clipboard_history = history
+            if hasattr(self, "_rebuild_record_index"):
+                self._rebuild_record_index()
             self.refresh_tree_view(keep_selection=False, keep_yview=False)
             self.refresh_folder_list(keep_selection=True)
             self._bump_history_revision()
@@ -2611,9 +3370,11 @@ class ClipboardLoggerApp:
                     if record.get("type") == "image" and record.get("content")
                 ]
                 self.clipboard_history = []
+                self._rebuild_record_index()
                 self._cleanup_removed_image_files(image_filenames)
-                self.thumbnail_cache = {}
+                self.thumbnail_cache = OrderedDict()
                 self.tree.delete(*self.tree.get_children())
+                self._update_tree_overview(0)
                 self._update_pin_ui()
                 self.refresh_folder_list(keep_selection=False)
                 self._bump_history_revision()
@@ -2765,6 +3526,7 @@ class ClipboardLoggerApp:
                 return
 
         self.clipboard_history = result.history
+        self._rebuild_record_index()
         self._cleanup_removed_image_files(result.removed_image_filenames)
 
         self.refresh_folder_list(keep_selection=True)
@@ -2834,10 +3596,12 @@ class ClipboardLoggerApp:
                 deduped = dedupe_rules.dedupe_all(snapshot_history)
                 new_history = deduped.history
                 removed_image_files = deduped.removed_image_filenames
+                has_changes = bool(deduped.changed or record_hashes)
             except Exception:
                 logger.exception("全量去重计算失败")
                 new_history = [rec for _, rec in snapshot]
                 removed_image_files = []
+                has_changes = bool(record_hashes)
 
             self._enqueue_event(
                 "full_dedup_apply",
@@ -2846,6 +3610,7 @@ class ClipboardLoggerApp:
                 revision=revision,
                 history=new_history,
                 removed_image_files=removed_image_files,
+                changed=has_changes,
             )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2872,7 +3637,14 @@ class ClipboardLoggerApp:
             )
             return
 
+        # 若既无重复记录也无新增图片哈希，跳过无意义的重绘与落盘
+        if event.get("changed") is False:
+            self._set_status_suffix("")
+            return
+
         self.clipboard_history = [dict(r) for r in new_history if isinstance(r, dict)]
+        if hasattr(self, "_rebuild_record_index"):
+            self._rebuild_record_index()
         self._cleanup_removed_image_files(removed_image_files)
 
         self.refresh_tree_view(keep_selection=False, keep_yview=True)
@@ -2902,6 +3674,8 @@ class ClipboardLoggerApp:
 
         deduped = dedupe_rules.dedupe_all(self.clipboard_history)
         self.clipboard_history = deduped.history
+        if hasattr(self, "_rebuild_record_index"):
+            self._rebuild_record_index()
         self._cleanup_removed_image_files(deduped.removed_image_filenames)
 
         self._bump_history_revision()
@@ -2910,12 +3684,11 @@ class ClipboardLoggerApp:
     def save_edited_content(self, content, window):
         """保存编辑后的内容为新记录"""
         if content:
-            # 检查编辑后的内容是否与任何现有记录相同
-            content_exists = False
-            for record in self.clipboard_history:
-                if record['content'] == content:
-                    content_exists = True
-                    break
+            # 仅与文本类型记录判重，避免与图片文件名误匹配
+            content_exists = any(
+                (record.get("type") or "text") == "text" and record.get("content") == content
+                for record in self.clipboard_history
+            )
             
             if content_exists:
                 # 内容已存在
@@ -2927,35 +3700,53 @@ class ClipboardLoggerApp:
                 messagebox.showinfo("成功", "内容已保存为新记录", parent=window)
                 self.statusbar.config(text="编辑内容已保存为新记录")
 
-    def create_thumbnail(self, img_path):
-        """创建图片缩略图"""
+    @staticmethod
+    def _hex_to_rgba(color_hex, default=(241, 245, 249, 255)):
         try:
-            # 检查缓存
+            text = str(color_hex or "").lstrip("#")
+            if len(text) == 6:
+                return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16), 255)
+        except Exception:
+            pass
+        return default
+
+    def create_thumbnail(self, img_path):
+        """创建图片缩略图（带主题背景色与有界 LRU 缓存）。"""
+        try:
+            # 检查缓存并更新 LRU 顺序
             if img_path in self.thumbnail_cache:
+                if hasattr(self.thumbnail_cache, "move_to_end"):
+                    self.thumbnail_cache.move_to_end(img_path)
                 return self.thumbnail_cache[img_path]
-                
-            # 加载图片
+
+            target_w, target_h = self.thumbnail_size
+            inner_size = (max(16, target_w - 8), max(16, target_h - 8))
+
+            # 先缩放再转 RGBA，降低大图瞬时内存占用
             with Image.open(img_path) as img:
-                img = img.convert('RGBA')
-            
-            # 创建白色背景图像
-            bg = Image.new('RGBA', self.thumbnail_size, (255, 255, 255, 255))
-            
-            # 调整图片大小，保持宽高比
-            img.thumbnail((self.thumbnail_size[0]-10, self.thumbnail_size[1]-10))
-            
-            # 计算居中位置
-            x = (self.thumbnail_size[0] - img.width) // 2
-            y = (self.thumbnail_size[1] - img.height) // 2
-            
-            # 将图片贴到白色背景上
-            bg.paste(img, (x, y), img)
-            
-            # 转换为PhotoImage对象
+                try:
+                    img.draft("RGB", (target_w * 2, target_h * 2))
+                except Exception:
+                    pass
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                img.thumbnail(inner_size, resampling)
+                thumb = img.convert("RGBA")
+
+            theme = self.themes.get(getattr(self, "current_theme", "light"), {})
+            bg_rgba = self._hex_to_rgba(theme.get("thumb_bg"))
+            bg = Image.new("RGBA", (target_w, target_h), bg_rgba)
+
+            x = (target_w - thumb.width) // 2
+            y = (target_h - thumb.height) // 2
+            bg.paste(thumb, (x, y), thumb)
+
             photo = ImageTk.PhotoImage(bg)
-            
-            # 缓存并返回
             self.thumbnail_cache[img_path] = photo
+            while len(self.thumbnail_cache) > THUMBNAIL_CACHE_MAX_SIZE:
+                if hasattr(self.thumbnail_cache, "popitem"):
+                    self.thumbnail_cache.popitem(last=False)
+                else:
+                    self.thumbnail_cache.pop(next(iter(self.thumbnail_cache)))
             return photo
         except Exception as e:
             print(f"创建缩略图失败: {e}")

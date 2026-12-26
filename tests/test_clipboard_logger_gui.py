@@ -320,6 +320,7 @@ def test_empty_history_shows_guidance_and_disables_clear():
     app.clear_button = Widget()
     app._get_filter_query = lambda: ""
     app.only_pinned_var = type("Var", (), {"get": lambda self: False})()
+    app._update_header_status = lambda: None
 
     ClipboardLoggerApp._update_tree_overview(app, 0)
 
@@ -507,4 +508,178 @@ def test_scaled_minimum_height_grows_for_high_dpi_and_is_capped():
 def test_dpi_awareness_is_noop_outside_windows(monkeypatch):
     monkeypatch.setattr(clipboard_logger_gui.sys, "platform", "linux")
     assert clipboard_logger_gui.enable_windows_dpi_awareness() is False
+
+
+def test_full_dedup_noop_skips_redraw_and_save():
+    calls = []
+    app = type("App", (), {})()
+    app._full_dedup_generation = 4
+    app._history_revision = 7
+    app.clipboard_history = [{"id": "a", "content": "x"}]
+    app._set_status_suffix = lambda text: calls.append(("suffix", text))
+    app.refresh_tree_view = lambda **kwargs: calls.append(("tree", kwargs))
+    app.save_log = lambda: calls.append(("save", None))
+
+    ClipboardLoggerApp._apply_full_dedup_result(
+        app,
+        {
+            "generation": 4,
+            "revision": 7,
+            "changed": False,
+            "history": [{"id": "a", "content": "x"}],
+            "removed_image_files": [],
+        },
+    )
+
+    assert calls == [("suffix", "")]
+
+
+def test_record_and_folder_indexes_provide_fast_lookup():
+    app = type("App", (), {})()
+    app.clipboard_history = [
+        {"id": "r1", "content": "alpha"},
+        {"id": "r2", "content": "beta"},
+    ]
+    app.folders = [{"id": "f1", "name": "工作"}, {"id": "f2", "name": "常用"}]
+
+    ClipboardLoggerApp._rebuild_record_index(app)
+    ClipboardLoggerApp._rebuild_folder_index(app)
+
+    assert ClipboardLoggerApp.get_record_by_id(app, "r2") == {"id": "r2", "content": "beta"}
+    assert ClipboardLoggerApp.get_record_by_id(app, "missing") is None
+    assert ClipboardLoggerApp.get_folder_name(app, "f1") == "工作"
+    assert ClipboardLoggerApp.get_folder_name(app, "missing") is None
+
+
+def test_same_timestamp_sorting_preserves_insertion_order():
+    class Var:
+        def __init__(self, value):
+            self.value = value
+
+        def get(self):
+            return self.value
+
+    app = type("App", (), {})()
+    app.clipboard_history = [
+        {"id": "first", "timestamp": "2026-07-15 10:00:00", "pinned": False},
+        {"id": "second", "timestamp": "2026-07-15 10:00:00", "pinned": False},
+        {"id": "third", "timestamp": "2026-07-15 10:00:00", "pinned": False},
+    ]
+
+    app.sort_var = Var("最新优先")
+    newest = ClipboardLoggerApp._iter_records_in_view_order(app)
+    assert [r["id"] for r in newest] == ["third", "second", "first"]
+
+    app.sort_var = Var("最早优先")
+    oldest = ClipboardLoggerApp._iter_records_in_view_order(app)
+    assert [r["id"] for r in oldest] == ["first", "second", "third"]
+
+
+def test_delete_record_by_id_refreshes_tree_overview():
+    overview_counts = []
+    remaining = ["r2"]
+
+    tree = type("Tree", (), {})()
+    tree.delete = lambda rid: None
+    tree.get_children = lambda: tuple(remaining)
+
+    app = type("App", (), {})()
+    app.root = object()
+    app.tree = tree
+    app.clipboard_history = [{"id": "r1", "type": "text"}, {"id": "r2", "type": "text"}]
+    app.get_record_by_id = lambda rid: {"id": "r1", "type": "text"} if rid == "r1" else None
+    app.delete_record = lambda rid: None
+    app.refresh_folder_list = lambda **kwargs: None
+    app._update_tree_overview = lambda count: overview_counts.append(count)
+    app._update_pin_ui = lambda: None
+
+    ClipboardLoggerApp._delete_record_by_id(app, "r1", confirm=False)
+
+    assert overview_counts == [1]
+
+
+def test_hidden_memory_trim_clears_thumbnails_only_when_hidden(monkeypatch):
+    from collections import OrderedDict
+
+    trimmed_ws = []
+    cleared_items = []
+    monkeypatch.setattr(clipboard_logger_gui, "trim_process_working_set", lambda: trimmed_ws.append(True))
+
+    state = {"value": "normal"}
+    app = type("App", (), {})()
+    app.root = type("Root", (), {"state": lambda self: state["value"]})()
+    app.tree = type(
+        "Tree",
+        (),
+        {
+            "get_children": lambda self: ("row1",),
+            "item": lambda self, iid, option=None, **kw: (
+                "thumb" if option == "image" else cleared_items.append((iid, kw))
+            ),
+        },
+    )()
+    app.thumbnail_cache = OrderedDict({"img1.png": object()})
+    app._thumbnails_trimmed = False
+
+    # 窗口可见时不回收
+    ClipboardLoggerApp._trim_memory_when_hidden(app)
+    assert len(app.thumbnail_cache) == 1
+    assert app._thumbnails_trimmed is False
+    assert trimmed_ws == []
+
+    # 窗口隐藏到托盘后释放缩略图并标记待恢复
+    state["value"] = "withdrawn"
+    ClipboardLoggerApp._trim_memory_when_hidden(app)
+    assert len(app.thumbnail_cache) == 0
+    assert app._thumbnails_trimmed is True
+    assert cleared_items == [("row1", {"image": ""})]
+    assert trimmed_ws == [True]
+
+
+def test_monitor_clipboard_skips_reads_when_sequence_unchanged(monkeypatch):
+    import threading
+
+    reads = []
+    stop_event = threading.Event()
+    seq_values = iter([42, 42])
+
+    def fake_seq():
+        try:
+            return next(seq_values)
+        except StopIteration:
+            stop_event.set()
+            return 42
+
+    monkeypatch.setattr(clipboard_logger_gui, "get_clipboard_sequence_number", fake_seq)
+    monkeypatch.setattr(clipboard_logger_gui, "CLIPBOARD_POLL_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(clipboard_logger_gui.pyperclip, "paste", lambda: reads.append("text"))
+
+    app = type("App", (), {})()
+    app.is_monitoring = True
+    app._monitor_stop_event = stop_event
+    app._last_clipboard_seq = 42
+    app.previous_content = None
+    app.previous_image_hash = None
+    app._get_clipboard_image = lambda: reads.append("image")
+    app._enqueue_event = lambda *args, **kwargs: reads.append(("event", args, kwargs))
+
+    ClipboardLoggerApp._monitor_clipboard(app)
+
+    assert reads == []
+
+
+def test_save_edited_content_only_dedupes_against_text_records(monkeypatch):
+    written = []
+    app = type("App", (), {})()
+    app.clipboard_history = [
+        {"id": "img1", "type": "image", "content": "same.png"},
+    ]
+    app.write_log = lambda content: written.append(content)
+    app.statusbar = type("Status", (), {"config": lambda self, **kwargs: None})()
+    monkeypatch.setattr(clipboard_logger_gui.messagebox, "showinfo", lambda *a, **kw: None)
+
+    ClipboardLoggerApp.save_edited_content(app, "same.png", object())
+
+    assert written == ["same.png"]
+
 

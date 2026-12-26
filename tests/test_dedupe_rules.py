@@ -188,3 +188,17 @@ def test_apply_new_image_hash_does_not_delete_filename_still_in_use():
     assert "uncategorized" in result.removed_ids
     assert "shared.png" not in result.removed_image_filenames
     assert any(record.get("id") == "other" for record in result.history)
+
+
+def test_dedupe_all_noop_reuses_untouched_records():
+    r1 = {"id": "1", "timestamp": "2026-01-01 00:00:00", "content": "A", "type": "text", "pinned": False, "folder_id": None}
+    r2 = {"id": "2", "timestamp": "2026-01-02 00:00:00", "content": "B", "type": "text", "pinned": True, "folder_id": "work"}
+    history = [r1, r2]
+
+    result = dedupe_rules.dedupe_all(history)
+
+    assert result.changed is False
+    assert result.history == history
+    assert result.history[0] is r1
+    assert result.history[1] is r2
+
