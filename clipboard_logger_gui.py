@@ -19,6 +19,7 @@ import sys
 import queue
 
 import app_logging
+import autostart_store
 import dedupe_rules
 import folder_store
 import history_store
@@ -38,7 +39,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.6.0"
+APP_VERSION = "6.7.0"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
@@ -91,8 +92,9 @@ def trim_process_working_set():
         return False
 
 class ClipboardLoggerApp:
-    def __init__(self, root):
+    def __init__(self, root, *, autostart_launch=False):
         self.root = root
+        self._autostart_launch = bool(autostart_launch)
         root.title("剪贴板记录器")
         try:
             min_width, min_height = self._scaled_min_window_size(root)
@@ -339,6 +341,15 @@ class ClipboardLoggerApp:
 
         self.app_menu = tk.Menu(self.menu_bar, tearoff=0)
         self.menu_bar.add_cascade(label="程序", menu=self.app_menu)
+        self.autostart_enabled = autostart_store.is_autostart_enabled()
+        self.autostart_var = tk.BooleanVar(value=self.autostart_enabled)
+        self.app_menu.add_checkbutton(
+            label="开机自启",
+            variable=self.autostart_var,
+            command=self._on_menu_toggle_autostart,
+            state=(tk.NORMAL if autostart_store.is_supported() else tk.DISABLED),
+        )
+        self.app_menu.add_separator()
         self.app_menu.add_command(label="打开历史日志", command=self.open_log_file)
         self.app_menu.add_command(label="打开图片目录", command=self.open_images_dir)
         self.app_menu.add_separator()
@@ -865,6 +876,15 @@ class ClipboardLoggerApp:
         # 启动自检去重：后台执行，避免影响正常使用
         self.root.after(200, self._start_startup_dedup_if_needed)
 
+        # 开机自启模式：静默隐藏在托盘并开启低功耗监听（不读取启动前已有剪贴板）
+        if self._autostart_launch:
+            try:
+                self.root.withdraw()
+            except Exception:
+                pass
+            self._schedule_idle_memory_trim()
+            self.start_monitoring()
+
     def _enqueue_event(self, event_type, **payload):
         self._event_queue.put({"type": event_type, **payload})
 
@@ -983,6 +1003,9 @@ class ClipboardLoggerApp:
                     else:
                         self.root.withdraw()
                         self._schedule_idle_memory_trim()
+
+                elif event_type == "tray_toggle_autostart":
+                    self.set_autostart(not bool(getattr(self, "autostart_enabled", False)))
 
                 elif event_type == "tray_quit":
                     self._request_quit()
@@ -1120,7 +1143,7 @@ class ClipboardLoggerApp:
             
             # 创建菜单
             # 说明：Windows 下，左键点击托盘图标会触发“默认菜单项（default=True）”。
-            # 我们用一个不可见的默认菜单项实现“左键切换显示/隐藏”，右键菜单只保留“退出”。
+            # 用不可见的默认菜单项实现“左键切换显示/隐藏”，右键菜单提供“开机自启”勾选与“退出”。
             menu = (
                 pystray.MenuItem(
                     "切换显示/隐藏",
@@ -1128,6 +1151,13 @@ class ClipboardLoggerApp:
                     default=True,
                     visible=False,
                 ),
+                pystray.MenuItem(
+                    "开机自启",
+                    self._on_tray_toggle_autostart,
+                    checked=lambda _item: bool(getattr(self, "autostart_enabled", False)),
+                    enabled=lambda _item: autostart_store.is_supported(),
+                ),
+                pystray.Menu.SEPARATOR,
                 pystray.MenuItem("退出", self.quit_app),
             )
             
@@ -1167,6 +1197,38 @@ class ClipboardLoggerApp:
 
     def toggle_window(self, *args, **kwargs):
         self._enqueue_event("tray_toggle")
+
+    def _on_tray_toggle_autostart(self, *args, **kwargs):
+        self._enqueue_event("tray_toggle_autostart")
+
+    def _on_menu_toggle_autostart(self):
+        self.set_autostart(bool(self.autostart_var.get()))
+
+    def set_autostart(self, enabled: bool):
+        target = bool(enabled)
+        try:
+            actual = autostart_store.set_autostart_enabled(target)
+        except Exception as e:
+            logger.exception("更新开机自启设置失败")
+            if hasattr(self, "autostart_var"):
+                self.autostart_var.set(bool(getattr(self, "autostart_enabled", False)))
+            messagebox.showerror(
+                "错误", f"更新开机自启设置失败：{e}", parent=self.root
+            )
+            return False
+
+        self.autostart_enabled = bool(actual)
+        if hasattr(self, "autostart_var"):
+            self.autostart_var.set(self.autostart_enabled)
+        if getattr(self, "tray_icon", None) is not None:
+            try:
+                self.tray_icon.update_menu()
+            except Exception:
+                pass
+        if hasattr(self, "statusbar"):
+            msg = "已开启开机自启（开机将静默隐藏到托盘）" if self.autostart_enabled else "已关闭开机自启"
+            self.statusbar.config(text=self._render_status_text(msg))
+        return self.autostart_enabled
 
     def on_minimize(self, event):
         if event.widget == self.root:
@@ -3935,6 +3997,9 @@ class ClipboardLoggerApp:
 
 if __name__ == "__main__":
     enable_windows_dpi_awareness()
+    autostart_launch = autostart_store.AUTOSTART_FLAG in sys.argv[1:]
     root = tk.Tk()
-    app = ClipboardLoggerApp(root)
+    if autostart_launch:
+        root.withdraw()
+    app = ClipboardLoggerApp(root, autostart_launch=autostart_launch)
     root.mainloop()

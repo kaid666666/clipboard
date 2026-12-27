@@ -693,4 +693,37 @@ def test_about_text_includes_author_and_github_repo():
     assert "https://github.com/kaid666666/clipboard" in text
 
 
+def test_set_autostart_syncs_var_tray_and_statusbar(monkeypatch):
+    calls = []
+    status_texts = []
+    var_state = {"val": False}
+
+    monkeypatch.setattr(
+        clipboard_logger_gui.autostart_store,
+        "set_autostart_enabled",
+        lambda enabled: (calls.append(("reg", enabled)) or bool(enabled)),
+    )
+
+    app = type("App", (), {})()
+    app.root = object()
+    app.autostart_enabled = False
+    app.autostart_var = type("Var", (), {"set": lambda self, v: var_state.update(val=v)})()
+    app.tray_icon = type("Tray", (), {"update_menu": lambda self: calls.append(("tray_menu", True))})()
+    app.statusbar = type("Status", (), {"config": lambda self, **kw: status_texts.append(kw["text"])})()
+    app._render_status_text = lambda text: text
+
+    assert ClipboardLoggerApp.set_autostart(app, True) is True
+    assert app.autostart_enabled is True
+    assert var_state["val"] is True
+    assert ("reg", True) in calls
+    assert ("tray_menu", True) in calls
+    assert "开启开机自启" in status_texts[-1]
+
+    assert ClipboardLoggerApp.set_autostart(app, False) is False
+    assert app.autostart_enabled is False
+    assert var_state["val"] is False
+    assert "关闭开机自启" in status_texts[-1]
+
+
+
 
