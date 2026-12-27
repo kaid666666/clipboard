@@ -6,7 +6,7 @@
 
 一个面向 Windows 的本地剪贴板历史管理工具。使用 Python 与 Tkinter 构建，支持文本与图片记录、实时搜索、文件夹拖拽归类、按分类去重、置顶、缩放预览、导出、开机自启、系统托盘低功耗待机及浅/深双主题；所有数据仅保存在本机。
 
-**当前版本：v6.8.2** · [下载 Windows 单文件版](https://github.com/kaid666666/clipboard/releases/latest)
+**当前版本：v6.8.3** · [下载 Windows 单文件版](https://github.com/kaid666666/clipboard/releases/latest)
 
 > 隐私优先：程序完全离线运行，不会上传剪贴板内容，也不会持久化搜索词；历史记录、图片、设置与错误日志均仅保存在本地运行目录，且默认排除在版本控制之外。
 
@@ -175,6 +175,11 @@ pyinstaller --noconfirm --clean packaging/ClipboardLogger.spec
 - [ ] 探索跨平台打包方案（macOS / Linux）。
 
 ## 版本历史
+
+### v6.8.3 (2026-12-27)
+
+- **修复鼠标右键双击快删未生效问题**：修正 Tkinter 中 `<Double-3>` 优先级高于 `<Button-3>` 导致第二次右击被吞掉、反而延迟弹出右键菜单的缺陷；现将 `<Double-3>` 直接接入无确认永久删除，并屏蔽 `<Triple-3>` 防止连续误删下一行（右键单击延迟同步放宽至 `340ms` 提升双击容错）。
+- **端到端真实 Tk 回归测试**：新增真实 Tkinter 事件派发回归测试，78 项测试全部通过。
 
 ### v6.8.2 (2026-12-27)
 

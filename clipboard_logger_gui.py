@@ -38,7 +38,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.8.2"
+APP_VERSION = "6.8.3"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
@@ -49,7 +49,7 @@ IDLE_MEMORY_TRIM_DELAY_MS = 10000
 EVENT_POLL_ACTIVE_MS = 100
 EVENT_POLL_IDLE_MS = 350
 CLIPBOARD_POLL_INTERVAL_SECONDS = 0.6
-RIGHT_DOUBLE_CLICK_MS = 300
+RIGHT_DOUBLE_CLICK_MS = 340
 TREE_PANE_MINSIZE = 420
 SIDE_PANE_MINSIZE = 236
 SIDE_PANE_DEFAULT_WIDTH = 264
@@ -1069,9 +1069,10 @@ class ClipboardLoggerApp:
         )
         self.side_help_hint.pack(fill="x", pady=(6, 2), padx=2)
         
-        # 绑定右键：单击打开菜单，双击同一条记录无需确认直接永久删除
+        # 绑定右键：单击打开菜单，双击同一条记录无需确认直接永久删除，三击忽略防止连删下一行
         self.tree.bind("<Button-3>", self.show_context_menu)
-        self.tree.bind("<Double-3>", lambda _e: "break")
+        self.tree.bind("<Double-3>", self._on_tree_right_double_click)
+        self.tree.bind("<Triple-3>", lambda _e: "break")
         
         # 绑定双击事件
         self.tree.bind("<Double-1>", self.show_content_preview)
@@ -3599,6 +3600,29 @@ class ClipboardLoggerApp:
             pass
         self._context_menu_visible = False
 
+    def _fast_delete_on_right_double_click(self, row_id):
+        ClipboardLoggerApp._cancel_pending_context_menu(self)
+        self._hide_context_menu()
+        self._last_right_click = None
+        self._delete_record_by_id(row_id, confirm=False)
+        if hasattr(self, "statusbar"):
+            try:
+                render = getattr(self, "_render_status_text", lambda s: s)
+                self.statusbar.config(text=render("已永久删除选中记录"))
+            except Exception:
+                pass
+
+    def _on_tree_right_double_click(self, event):
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            self._hide_context_menu()
+            return "break"
+        last_click = getattr(self, "_last_right_click", None)
+        if last_click and last_click[0] != row_id:
+            return "break"
+        ClipboardLoggerApp._fast_delete_on_right_double_click(self, row_id)
+        return "break"
+
     def show_context_menu(self, event):
         row_id = self.tree.identify_row(event.y)
         if not row_id:
@@ -3612,17 +3636,8 @@ class ClipboardLoggerApp:
             and last_click[0] == row_id
             and (now - last_click[1]) * 1000.0 <= RIGHT_DOUBLE_CLICK_MS
         ):
-            # 同一条记录在双击间隔内再次右击：取消待弹出的菜单，无需确认直接永久删除
-            ClipboardLoggerApp._cancel_pending_context_menu(self)
-            self._hide_context_menu()
-            self._last_right_click = None
-            self._delete_record_by_id(row_id, confirm=False)
-            if hasattr(self, "statusbar"):
-                try:
-                    render = getattr(self, "_render_status_text", lambda s: s)
-                    self.statusbar.config(text=render("已永久删除选中记录"))
-                except Exception:
-                    pass
+            # 同一条记录在双击间隔内再次右击（即使轻微移动鼠标未触发系统 Double-3）：直接永久删除
+            ClipboardLoggerApp._fast_delete_on_right_double_click(self, row_id)
             return "break"
 
         ClipboardLoggerApp._cancel_pending_context_menu(self)

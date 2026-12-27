@@ -1152,6 +1152,60 @@ def test_modern_vertical_scrollbar_enforces_visible_min_thumb_and_maps_drag():
         root.destroy()
 
 
+def test_real_tk_right_double_click_deletes_row_without_opening_menu(monkeypatch):
+    import tkinter as tk
+
+    monkeypatch.setattr(ClipboardLoggerApp, "create_tray_icon", lambda self: None)
+    monkeypatch.setattr(ClipboardLoggerApp, "_start_startup_dedup_if_needed", lambda self: None)
+    monkeypatch.setattr(ClipboardLoggerApp, "load_log", lambda self: None)
+    monkeypatch.setattr(ClipboardLoggerApp, "save_log", lambda self, immediate=False: None)
+    monkeypatch.setattr(clipboard_logger_gui, "RIGHT_DOUBLE_CLICK_MS", 80)
+
+    root = tk.Tk()
+    try:
+        app = ClipboardLoggerApp(root)
+        root.geometry("900x560")
+        menu_opened = []
+        app._show_context_menu_now = lambda x, y: menu_opened.append((x, y))
+        app.clipboard_history = [
+            {"id": "row-1", "type": "text", "content": "first", "timestamp": "2026-12-27 10:00:00"},
+            {"id": "row-2", "type": "text", "content": "second", "timestamp": "2026-12-27 09:59:00"},
+        ]
+        app._rebuild_record_index()
+        app.refresh_tree_view(keep_selection=False, keep_yview=False)
+        root.update()
+
+        bbox = app.tree.bbox("row-1")
+        assert bbox, "row-1 should be visible"
+        click_x = bbox[0] + 40
+        click_y = bbox[1] + bbox[3] // 2
+
+        # 真实触发 Tk 的右键双击 + 误触第三击（Button-3 -> Double-3 -> Triple-3）
+        app.tree.event_generate("<ButtonPress-3>", x=click_x, y=click_y, time=1000)
+        app.tree.event_generate("<ButtonRelease-3>", x=click_x, y=click_y, time=1020)
+        app.tree.event_generate("<ButtonPress-3>", x=click_x, y=click_y, time=1120)
+        app.tree.event_generate("<ButtonRelease-3>", x=click_x, y=click_y, time=1140)
+        app.tree.event_generate("<ButtonPress-3>", x=click_x, y=click_y, time=1240)
+        app.tree.event_generate("<ButtonRelease-3>", x=click_x, y=click_y, time=1260)
+        root.update()
+
+        # 等待超过右键菜单延迟，确保菜单没有延迟弹出
+        root.after(120, root.quit)
+        root.mainloop()
+
+        remaining_ids = [r["id"] for r in app.clipboard_history]
+        assert remaining_ids == ["row-2"]
+        assert not app.tree.exists("row-1")
+        assert app.tree.exists("row-2")
+        assert menu_opened == []
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+
 
 
 
