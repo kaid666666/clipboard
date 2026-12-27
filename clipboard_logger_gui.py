@@ -38,21 +38,28 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.8.3"
+APP_VERSION = "6.9.0"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
 MONO_FONT = "Consolas" if sys.platform == "win32" else "TkFixedFont"
 THUMBNAIL_CACHE_MAX_SIZE = 160
 THUMBNAIL_VIEWPORT_BUFFER = 20
-IDLE_MEMORY_TRIM_DELAY_MS = 10000
+IDLE_MEMORY_TRIM_DELAY_MS = 2500
+HIDDEN_POST_SAVE_TRIM_DELAY_MS = 1200
+VISIBLE_IDLE_TRIM_DELAY_MS = 10000
 EVENT_POLL_ACTIVE_MS = 100
-EVENT_POLL_IDLE_MS = 350
+EVENT_POLL_IDLE_MS = 600
 CLIPBOARD_POLL_INTERVAL_SECONDS = 0.6
 RIGHT_DOUBLE_CLICK_MS = 340
 TREE_PANE_MINSIZE = 420
 SIDE_PANE_MINSIZE = 236
 SIDE_PANE_DEFAULT_WIDTH = 264
+
+_WIN32_SEQ_FN = None
+_WIN32_SEQ_INIT = False
+_WIN32_MEM_FUNCS = None
+_WIN32_MEM_INIT = False
 
 
 def enable_windows_dpi_awareness():
@@ -68,48 +75,74 @@ def enable_windows_dpi_awareness():
 
 
 def get_clipboard_sequence_number():
-    """读取 Windows 剪贴板序号（零开销，不加锁）；非 Windows 返回 None。"""
+    """读取 Windows 剪贴板序号（零开销，缓存函数句柄不重复导入）；非 Windows 返回 None。"""
+    global _WIN32_SEQ_FN, _WIN32_SEQ_INIT
     if sys.platform != "win32":
         return None
-    try:
-        import ctypes
+    if not _WIN32_SEQ_INIT:
+        _WIN32_SEQ_INIT = True
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
 
-        return int(ctypes.windll.user32.GetClipboardSequenceNumber())
-    except (AttributeError, OSError, ValueError):
+            fn = ctypes.windll.user32.GetClipboardSequenceNumber
+            fn.argtypes = []
+            fn.restype = wt.DWORD
+            _WIN32_SEQ_FN = fn
+        except (AttributeError, OSError):
+            _WIN32_SEQ_FN = None
+    if _WIN32_SEQ_FN is None:
+        return None
+    try:
+        return int(_WIN32_SEQ_FN())
+    except (OSError, ValueError):
         return None
 
 
 def trim_process_working_set():
-    """在 Windows 上提示系统回收闲置工作集内存（正确声明 64 位句柄），失败时安全忽略。"""
+    """在 Windows 上提示系统回收闲置工作集内存（缓存 64 位句柄与函数），失败时安全忽略。"""
+    global _WIN32_MEM_FUNCS, _WIN32_MEM_INIT
     if sys.platform != "win32":
         return False
-    try:
-        import ctypes
-        import ctypes.wintypes as wt
-
-        kernel32 = ctypes.windll.kernel32
-        kernel32.GetCurrentProcess.restype = wt.HANDLE
-        handle = kernel32.GetCurrentProcess()
+    if not _WIN32_MEM_INIT:
+        _WIN32_MEM_INIT = True
         try:
-            psapi = ctypes.windll.psapi
-            psapi.EmptyWorkingSet.argtypes = [wt.HANDLE]
-            psapi.EmptyWorkingSet.restype = wt.BOOL
-            if psapi.EmptyWorkingSet(handle):
-                return True
-        except (AttributeError, OSError):
-            pass
-        kernel32.SetProcessWorkingSetSize.argtypes = [
-            wt.HANDLE,
-            ctypes.c_size_t,
-            ctypes.c_size_t,
-        ]
-        kernel32.SetProcessWorkingSetSize.restype = wt.BOOL
-        return bool(
-            kernel32.SetProcessWorkingSetSize(
-                handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)
+            import ctypes
+            import ctypes.wintypes as wt
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = wt.HANDLE
+            empty_ws = None
+            try:
+                psapi = ctypes.windll.psapi
+                psapi.EmptyWorkingSet.argtypes = [wt.HANDLE]
+                psapi.EmptyWorkingSet.restype = wt.BOOL
+                empty_ws = psapi.EmptyWorkingSet
+            except (AttributeError, OSError):
+                empty_ws = None
+            kernel32.SetProcessWorkingSetSize.argtypes = [
+                wt.HANDLE,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+            ]
+            kernel32.SetProcessWorkingSetSize.restype = wt.BOOL
+            _WIN32_MEM_FUNCS = (
+                kernel32.GetCurrentProcess,
+                empty_ws,
+                kernel32.SetProcessWorkingSetSize,
+                ctypes.c_size_t(-1),
             )
-        )
-    except (AttributeError, OSError):
+        except (AttributeError, OSError):
+            _WIN32_MEM_FUNCS = None
+    if _WIN32_MEM_FUNCS is None:
+        return False
+    try:
+        get_proc, empty_ws, set_ws, neg_one = _WIN32_MEM_FUNCS
+        handle = get_proc()
+        if empty_ws is not None and empty_ws(handle):
+            return True
+        return bool(set_ws(handle, neg_one, neg_one))
+    except OSError:
         return False
 
 
@@ -350,6 +383,7 @@ class ClipboardLoggerApp:
         self._tree_trimmed = False
         self._saved_view_before_trim = None
         self._memory_trim_after_id = None
+        self._visible_trim_after_id = None
         self._sash_drag = None
         self._last_tree_viewport_height = None
         self._last_actions_wraplength = 220
@@ -516,6 +550,7 @@ class ClipboardLoggerApp:
 
         self.is_monitoring = False
         self.previous_content = ""
+        self._previous_text_hash = None
         self.previous_image_hash = None
         self._last_clipboard_seq = None
         self._monitor_stop_event = threading.Event()
@@ -532,6 +567,7 @@ class ClipboardLoggerApp:
         self._context_menu_after_id = None
         self._last_right_click = None
         self._history_revision = 0
+        self._last_clean_dedup_revision = None
         self._status_suffix = ""
         self._startup_dedup_started = False
         self._pending_image_ingests = deque()
@@ -1123,6 +1159,8 @@ class ClipboardLoggerApp:
         root.protocol("WM_DELETE_WINDOW", self.on_closing)
         root.bind("<Unmap>", self.on_minimize)
         root.bind("<Map>", self._on_window_restore, add="+")
+        root.bind("<FocusOut>", self._on_window_focus_out, add="+")
+        root.bind("<FocusIn>", self._on_window_focus_in, add="+")
         root.bind("<Configure>", self._on_root_configure_density, add="+")
 
         # 加载日志和图像缩略图
@@ -1171,8 +1209,15 @@ class ClipboardLoggerApp:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _compute_image_hash_from_pil(self, pil_img: Image.Image):
+        img = None
+        owned = False
+        payload = None
         try:
-            img = pil_img.convert("RGBA")
+            if pil_img.mode == "RGBA":
+                img = pil_img
+            else:
+                img = pil_img.convert("RGBA")
+                owned = True
             w, h = img.size
             payload = img.tobytes()
             hsh = hashlib.sha256()
@@ -1181,6 +1226,13 @@ class ClipboardLoggerApp:
             return hsh.hexdigest()
         except Exception:
             return None
+        finally:
+            del payload
+            if owned and img is not None:
+                try:
+                    img.close()
+                except Exception:
+                    pass
 
     def _compute_image_hash_from_file(self, img_path: str):
         try:
@@ -1316,6 +1368,7 @@ class ClipboardLoggerApp:
 
     def _restore_window_from_tray(self):
         self._cancel_idle_memory_trim()
+        self._cancel_visible_idle_trim()
         self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
         self.root.deiconify()
         self.root.lift()
@@ -1334,16 +1387,59 @@ class ClipboardLoggerApp:
                 pass
             self._memory_trim_after_id = None
 
-    def _schedule_idle_memory_trim(self):
+    def _schedule_idle_memory_trim(self, delay_ms=None):
         self._cancel_idle_memory_trim()
+        self._cancel_visible_idle_trim()
         if not hasattr(self.root, "after"):
             return
+        wait_ms = IDLE_MEMORY_TRIM_DELAY_MS if delay_ms is None else max(100, int(delay_ms))
         try:
             self._memory_trim_after_id = self.root.after(
-                IDLE_MEMORY_TRIM_DELAY_MS, self._trim_memory_when_hidden
+                wait_ms, self._trim_memory_when_hidden
             )
         except Exception:
             self._memory_trim_after_id = None
+
+    def _cancel_visible_idle_trim(self):
+        after_id = getattr(self, "_visible_trim_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._visible_trim_after_id = None
+
+    def _schedule_visible_idle_trim(self, delay_ms=None):
+        self._cancel_visible_idle_trim()
+        if not hasattr(self.root, "after"):
+            return
+        wait_ms = VISIBLE_IDLE_TRIM_DELAY_MS if delay_ms is None else max(500, int(delay_ms))
+        try:
+            self._visible_trim_after_id = self.root.after(
+                wait_ms, self._trim_memory_when_visible_idle
+            )
+        except Exception:
+            self._visible_trim_after_id = None
+
+    def _trim_memory_when_visible_idle(self):
+        self._visible_trim_after_id = None
+        if self._is_window_hidden():
+            self._trim_memory_when_hidden()
+            return
+        # 可见但闲置时仅回收冷内存页与 Python 垃圾，不卸载可见列表与缩略图，避免界面闪烁
+        gc.collect()
+        trim_process_working_set()
+
+    def _on_window_focus_out(self, event=None):
+        if event is not None and event.widget != self.root:
+            return
+        if not self._is_window_hidden():
+            self._schedule_visible_idle_trim()
+
+    def _on_window_focus_in(self, event=None):
+        if event is not None and event.widget != self.root:
+            return
+        self._cancel_visible_idle_trim()
 
     def _trim_memory_when_hidden(self):
         self._memory_trim_after_id = None
@@ -1399,6 +1495,7 @@ class ClipboardLoggerApp:
         if event is not None and event.widget != self.root:
             return
         self._cancel_idle_memory_trim()
+        self._cancel_visible_idle_trim()
         self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
         self._restore_trimmed_view_if_needed()
 
@@ -2236,10 +2333,25 @@ class ClipboardLoggerApp:
         else:
             self.stop_monitoring()
 
+    @staticmethod
+    def _hash_text(content):
+        if content is None:
+            return None
+        try:
+            return hashlib.sha256(str(content).encode("utf-8", errors="surrogatepass")).digest()
+        except Exception:
+            return None
+
+    def _needs_full_dedup(self):
+        last_clean = getattr(self, "_last_clean_dedup_revision", None)
+        cur_rev = int(getattr(self, "_history_revision", 0) or 0)
+        return last_clean is None or last_clean != cur_rev
+
     def start_monitoring(self):
         if self.is_monitoring:
             return
         self.previous_content = None
+        self._previous_text_hash = None
         self.previous_image_hash = None
         self._last_clipboard_seq = get_clipboard_sequence_number()
         self._monitor_stop_event.clear()
@@ -2250,7 +2362,12 @@ class ClipboardLoggerApp:
         self.statusbar.config(text=self._render_status_text("监控中（低功耗监听剪贴板变化）"))
         self.monitoring_thread = threading.Thread(target=self._monitor_clipboard, daemon=True)
         self.monitoring_thread.start()
-        self._start_background_full_dedup(reason="开始监控自检")
+        if self._needs_full_dedup():
+            self._start_background_full_dedup(reason="开始监控自检")
+        elif self._is_window_hidden():
+            self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
+        else:
+            self._schedule_visible_idle_trim(delay_ms=5000)
 
     def stop_monitoring(self):
         if not self.is_monitoring:
@@ -2261,7 +2378,7 @@ class ClipboardLoggerApp:
         self._apply_monitor_button_style()
         self._update_header_status("stopped")
         self.statusbar.config(text=self._render_status_text("已停止监控"))
-        if not self._quit_requested:
+        if not self._quit_requested and self._needs_full_dedup():
             self._start_background_full_dedup(reason="停止监控自检")
 
     def _monitor_clipboard(self):
@@ -2297,22 +2414,25 @@ class ClipboardLoggerApp:
                         self._last_clipboard_seq = seq
                     consecutive_errors = 0
                 else:
-                    # 如果剪贴板中没有图片，检查文本
+                    # 如果剪贴板中没有图片，检查文本（仅保留 32 字节摘要对比，避免长期滞留大段文本）
                     current_content = pyperclip.paste()
-                    if self.previous_content is not None and current_content != self.previous_content:
+                    text_hash = ClipboardLoggerApp._hash_text(current_content)
+                    prev_hash = getattr(self, "_previous_text_hash", None)
+                    if prev_hash is not None and text_hash != prev_hash:
                         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        self.previous_content = current_content
+                        self._previous_text_hash = text_hash
+                        self.previous_content = ""
                         self._enqueue_event("new_text", content=current_content)
                         self._enqueue_event("status", text=f"最后更新: {timestamp}")
-                    elif self.previous_content is None:
+                    elif prev_hash is None:
+                        self._previous_text_hash = text_hash
+                        self.previous_content = ""
                         if seq is not None and seq != 0:
                             # 序号已变化说明是启动后的新复制内容，立即记录
                             timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            self.previous_content = current_content
                             self._enqueue_event("new_text", content=current_content)
                             self._enqueue_event("status", text=f"最后更新: {timestamp}")
-                        else:
-                            self.previous_content = current_content
+                    del current_content
                     if seq is not None and seq != 0:
                         self._last_clipboard_seq = seq
                     consecutive_errors = 0
@@ -2377,12 +2497,19 @@ class ClipboardLoggerApp:
         )
         self.clipboard_history = result.history
         self._rebuild_record_index()
-        if getattr(self, "_tree_trimmed", False) and self._is_window_hidden():
-            self._schedule_idle_memory_trim()
+        if self._is_window_hidden():
+            self._tree_trimmed = True
+            self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
         else:
             self.refresh_folder_list(keep_selection=True)
             self.refresh_tree_view(keep_selection=False, keep_yview=True)
+        was_clean = (
+            getattr(self, "_last_clean_dedup_revision", None)
+            == int(getattr(self, "_history_revision", 0) or 0)
+        )
         self._bump_history_revision()
+        if was_clean:
+            self._last_clean_dedup_revision = self._history_revision
         self.save_log()
     
     def format_content_for_display(self, content):
@@ -4216,6 +4343,13 @@ class ClipboardLoggerApp:
         except Exception as e:
             logger.exception("保存历史日志失败")
             messagebox.showerror("错误", f"保存日志文件失败: {e}", parent=self.root)
+            return
+        if not getattr(self, "_quit_requested", False):
+            if hasattr(self, "_is_window_hidden") and self._is_window_hidden():
+                if hasattr(self, "_schedule_idle_memory_trim"):
+                    self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
+            elif hasattr(self, "_schedule_visible_idle_trim"):
+                self._schedule_visible_idle_trim()
 
     def load_log(self):
         try:
@@ -4312,6 +4446,8 @@ class ClipboardLoggerApp:
                 stream = BytesIO(image_data)
                 with Image.open(stream) as img:
                     img_copy = img.copy()
+                stream.close()
+                del stream
 
                 incoming_hash = self._compute_image_hash_from_pil(img_copy)
                 if not incoming_hash:
@@ -4320,6 +4456,9 @@ class ClipboardLoggerApp:
                 buf = BytesIO()
                 img_copy.save(buf, format="PNG")
                 png_bytes = buf.getvalue()
+                buf.close()
+                img_copy.close()
+                del img_copy, buf
             except Exception as e:
                 logger.exception("处理剪贴板图片失败")
                 self._enqueue_event("image_ingest_failed", message=str(e))
@@ -4367,6 +4506,8 @@ class ClipboardLoggerApp:
                     rec["image_hash"] = record_hashes[rid]
 
         self._upsert_image_by_hash(incoming_hash, png_bytes)
+        if isinstance(event, dict):
+            event.pop("png_bytes", None)
 
     def _cleanup_removed_image_files(self, filenames):
         used_filenames = {
@@ -4410,12 +4551,19 @@ class ClipboardLoggerApp:
         self._rebuild_record_index()
         self._cleanup_removed_image_files(result.removed_image_filenames)
 
-        if getattr(self, "_tree_trimmed", False) and self._is_window_hidden():
-            self._schedule_idle_memory_trim()
+        if self._is_window_hidden():
+            self._tree_trimmed = True
+            self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
         else:
             self.refresh_folder_list(keep_selection=True)
             self.refresh_tree_view(keep_selection=False, keep_yview=True)
+        was_clean = (
+            getattr(self, "_last_clean_dedup_revision", None)
+            == int(getattr(self, "_history_revision", 0) or 0)
+        )
         self._bump_history_revision()
+        if was_clean:
+            self._last_clean_dedup_revision = self._history_revision
         self.save_log()
 
     def _start_background_full_dedup(self, *, reason: str):
@@ -4528,7 +4676,13 @@ class ClipboardLoggerApp:
 
         # 若既无重复记录也无新增图片哈希，跳过无意义的重绘与落盘
         if event.get("changed") is False:
+            self._last_clean_dedup_revision = int(getattr(self, "_history_revision", 0) or 0)
             self._set_status_suffix("")
+            if hasattr(self, "_is_window_hidden") and self._is_window_hidden():
+                if hasattr(self, "_schedule_idle_memory_trim"):
+                    self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
+            elif hasattr(self, "_schedule_visible_idle_trim"):
+                self._schedule_visible_idle_trim()
             return
 
         self.clipboard_history = [dict(r) for r in new_history if isinstance(r, dict)]
@@ -4536,9 +4690,15 @@ class ClipboardLoggerApp:
             self._rebuild_record_index()
         self._cleanup_removed_image_files(removed_image_files)
 
-        self.refresh_tree_view(keep_selection=False, keep_yview=True)
-        self.refresh_folder_list(keep_selection=True)
+        if hasattr(self, "_is_window_hidden") and self._is_window_hidden():
+            self._tree_trimmed = True
+            if hasattr(self, "_schedule_idle_memory_trim"):
+                self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
+        else:
+            self.refresh_tree_view(keep_selection=False, keep_yview=True)
+            self.refresh_folder_list(keep_selection=True)
         self._bump_history_revision()
+        self._last_clean_dedup_revision = int(getattr(self, "_history_revision", 0) or 0)
         self.save_log()
         self._set_status_suffix("")
 

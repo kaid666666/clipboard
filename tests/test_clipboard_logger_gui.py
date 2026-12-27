@@ -1228,6 +1228,111 @@ def test_real_tk_right_double_click_deletes_row_without_opening_menu(
             pass
 
 
+def test_monitoring_skips_redundant_dedup_and_trims_after_hidden_save(monkeypatch):
+    trimmed = []
+    dedups = []
+    hidden_schedules = []
+    visible_schedules = []
+    saved = []
+
+    monkeypatch.setattr(clipboard_logger_gui, "trim_process_working_set", lambda: trimmed.append(True) or True)
+    monkeypatch.setattr(clipboard_logger_gui.history_store, "save_json_atomic", lambda p, v: saved.append((p, len(v))))
+
+    app = type("App", (), {})()
+    app.root = type("Root", (), {"state": lambda self: "withdrawn"})()
+    app.log_file = "fake.json"
+    app.clipboard_history = []
+    app._history_revision = 3
+    app._last_clean_dedup_revision = 3
+    app._quit_requested = False
+    app._tree_trimmed = False
+    app._save_log_after_id = None
+    app._visible_trim_after_id = None
+    app._is_window_hidden = MethodType(ClipboardLoggerApp._is_window_hidden, app)
+    app._needs_full_dedup = MethodType(ClipboardLoggerApp._needs_full_dedup, app)
+    app._schedule_idle_memory_trim = lambda delay_ms=None: hidden_schedules.append(delay_ms)
+    app._schedule_visible_idle_trim = lambda delay_ms=None: visible_schedules.append(delay_ms)
+    app._start_background_full_dedup = lambda *, reason: dedups.append(reason)
+    app._set_status_suffix = lambda s: None
+    app._full_dedup_generation = 1
+
+    # 历史已是去重洁净版本时，不应重复扫描全量历史
+    assert app._needs_full_dedup() is False
+
+    # 隐藏态保存日志后，应自动预约短延迟（1.2s）内存回收
+    ClipboardLoggerApp._write_log_file_atomic(app)
+    assert len(saved) == 1
+    assert hidden_schedules == [clipboard_logger_gui.HIDDEN_POST_SAVE_TRIM_DELAY_MS]
+    assert visible_schedules == []
+
+    # 后台去重在隐藏态完成（有变更）时，不重绘隐藏的 Treeview，而是标记待恢复并预约回收
+    hidden_schedules.clear()
+    refreshed = []
+    app.refresh_tree_view = lambda **kw: refreshed.append("tree")
+    app.refresh_folder_list = lambda **kw: refreshed.append("folders")
+    app._cleanup_removed_image_files = lambda files: None
+    app._bump_history_revision = lambda: setattr(app, "_history_revision", app._history_revision + 1)
+    app.save_log = lambda: None
+
+    ClipboardLoggerApp._apply_full_dedup_result(
+        app,
+        {
+            "reason": "test",
+            "generation": 1,
+            "revision": 3,
+            "history": [{"id": "r1", "type": "text", "content": "hi"}],
+            "removed_image_files": [],
+            "changed": True,
+        },
+    )
+    assert refreshed == []
+    assert app._tree_trimmed is True
+    assert hidden_schedules == [clipboard_logger_gui.HIDDEN_POST_SAVE_TRIM_DELAY_MS]
+
+    # 可见闲置回收：调用 Working Set 回收但不卸载可见列表
+    app.root = type("Root", (), {"state": lambda self: "normal"})()
+    ClipboardLoggerApp._trim_memory_when_visible_idle(app)
+    assert trimmed == [True]
+
+
+def test_monitor_clipboard_uses_text_hash_instead_of_retaining_large_string(monkeypatch):
+    import threading
+
+    stop_event = threading.Event()
+    seq_values = iter([10, 11, 11])
+    big_text = "X" * 50000
+    events = []
+
+    def fake_seq():
+        try:
+            return next(seq_values)
+        except StopIteration:
+            stop_event.set()
+            return 11
+
+    monkeypatch.setattr(clipboard_logger_gui, "get_clipboard_sequence_number", fake_seq)
+    monkeypatch.setattr(clipboard_logger_gui, "CLIPBOARD_POLL_INTERVAL_SECONDS", 0.001)
+    monkeypatch.setattr(clipboard_logger_gui.pyperclip, "paste", lambda: big_text)
+
+    app = type("App", (), {})()
+    app.is_monitoring = True
+    app._monitor_stop_event = stop_event
+    app._last_clipboard_seq = 10
+    app.previous_content = None
+    app._previous_text_hash = None
+    app.previous_image_hash = None
+    app._get_clipboard_image = lambda: None
+    app._enqueue_event = lambda ev_type, **kw: events.append((ev_type, len(kw.get("content", ""))))
+
+    ClipboardLoggerApp._monitor_clipboard(app)
+
+    assert ("new_text", 50000) in events
+    # 不再长期持有 50KB 原文，只保留 32 字节 SHA-256 摘要
+    assert app.previous_content == ""
+    assert isinstance(app._previous_text_hash, bytes) and len(app._previous_text_hash) == 32
+
+
+
 
 
 
