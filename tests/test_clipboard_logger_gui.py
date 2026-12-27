@@ -820,6 +820,82 @@ def test_evict_offscreen_thumbnails_never_evicts_protected_visible_paths(monkeyp
     assert "r3" in app._attached_thumb_rows
 
 
+def test_hidden_memory_trim_unloads_and_restores_treeview_rows(monkeypatch):
+    from collections import OrderedDict
+
+    deleted = []
+    refreshes = []
+    monkeypatch.setattr(clipboard_logger_gui, "trim_process_working_set", lambda: True)
+
+    class FakeTree:
+        def __init__(self):
+            self.rows = ["r1", "r2", "r3"]
+
+        def get_children(self):
+            return tuple(self.rows)
+
+        def item(self, iid, option=None, **kw):
+            return ""
+
+        def selection(self):
+            return ("r2",)
+
+        def yview(self):
+            return (0.25, 0.75)
+
+        def delete(self, *iids):
+            deleted.extend(iids)
+            self.rows = [r for r in self.rows if r not in iids]
+
+        def exists(self, iid):
+            return iid in ("r1", "r2", "r3")
+
+        def selection_set(self, *iids):
+            refreshes.append(("select", iids))
+
+        def focus(self, iid):
+            refreshes.append(("focus", iid))
+
+        def yview_moveto(self, pos):
+            refreshes.append(("yview", pos))
+
+    app = type("App", (), {})()
+    app.root = type("Root", (), {"state": lambda self: "withdrawn"})()
+    app.tree = FakeTree()
+    app.thumbnail_cache = OrderedDict()
+    app._image_row_paths = {"r1": "a.png"}
+    app._path_to_row_ids = {"a.png": {"r1"}}
+    app._attached_thumb_rows = {"r1"}
+    app._thumbnails_trimmed = False
+    app._tree_trimmed = False
+    app._saved_view_before_trim = None
+    app.refresh_folder_list = lambda **kw: refreshes.append(("folders", kw))
+    app.refresh_tree_view = lambda **kw: refreshes.append(("tree", kw))
+    app._update_pin_ui = lambda: refreshes.append(("pin_ui", None))
+    app._schedule_visible_thumbnails = lambda **kw: refreshes.append(("thumbs", kw))
+
+    ClipboardLoggerApp._trim_memory_when_hidden(app)
+    assert deleted == ["r1", "r2", "r3"]
+    assert app._tree_trimmed is True
+    assert app._image_row_paths == {}
+    assert app._saved_view_before_trim == (("r2",), (0.25, 0.75))
+
+    ClipboardLoggerApp._restore_trimmed_view_if_needed(app)
+    assert app._tree_trimmed is False
+    assert ("folders", {"keep_selection": True}) in refreshes
+    assert ("tree", {"keep_selection": False, "keep_yview": False}) in refreshes
+    assert ("select", ("r2",)) in refreshes
+    assert ("yview", 0.25) in refreshes
+
+
+def test_trim_process_working_set_succeeds_on_windows():
+    if clipboard_logger_gui.sys.platform == "win32":
+        assert clipboard_logger_gui.trim_process_working_set() is True
+    else:
+        assert clipboard_logger_gui.trim_process_working_set() is False
+
+
+
 
 
 

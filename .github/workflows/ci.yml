@@ -26,6 +26,6 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pytest
       - name: Compile modules
-        run: python -m py_compile clipboard_logger_gui.py app_logging.py dedupe_rules.py folder_store.py history_store.py image_store.py settings_store.py
+        run: python -m py_compile clipboard_logger_gui.py app_logging.py autostart_store.py dedupe_rules.py folder_store.py history_store.py image_store.py settings_store.py
       - name: Run tests
         run: python -m pytest -q

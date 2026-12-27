@@ -9,7 +9,6 @@ import threading
 import os
 import shutil
 import subprocess
-import webbrowser
 from datetime import datetime
 import pystray
 from PIL import Image, ImageDraw, ImageTk
@@ -39,7 +38,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.7.1"
+APP_VERSION = "6.8.0"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
@@ -77,15 +76,32 @@ def get_clipboard_sequence_number():
 
 
 def trim_process_working_set():
-    """在 Windows 上提示系统回收闲置工作集内存，失败时安全忽略。"""
+    """在 Windows 上提示系统回收闲置工作集内存（正确声明 64 位句柄），失败时安全忽略。"""
     if sys.platform != "win32":
         return False
     try:
         import ctypes
+        import ctypes.wintypes as wt
 
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = wt.HANDLE
+        handle = kernel32.GetCurrentProcess()
+        try:
+            psapi = ctypes.windll.psapi
+            psapi.EmptyWorkingSet.argtypes = [wt.HANDLE]
+            psapi.EmptyWorkingSet.restype = wt.BOOL
+            if psapi.EmptyWorkingSet(handle):
+                return True
+        except (AttributeError, OSError):
+            pass
+        kernel32.SetProcessWorkingSetSize.argtypes = [
+            wt.HANDLE,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+        ]
+        kernel32.SetProcessWorkingSetSize.restype = wt.BOOL
         return bool(
-            ctypes.windll.kernel32.SetProcessWorkingSetSize(
+            kernel32.SetProcessWorkingSetSize(
                 handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)
             )
         )
@@ -141,6 +157,8 @@ class ClipboardLoggerApp:
         self._attached_thumb_rows = set()
         self._thumb_load_after_id = None
         self._thumbnails_trimmed = False
+        self._tree_trimmed = False
+        self._saved_view_before_trim = None
         self._memory_trim_after_id = None
 
         # UI 密度（非最大化更紧凑，最大化更舒展）
@@ -1037,6 +1055,38 @@ class ClipboardLoggerApp:
                 self._event_poll_interval_ms = min(cap, self._event_poll_interval_ms + 50)
             self.root.after(self._event_poll_interval_ms, self._process_event_queue)
 
+    def _is_window_hidden(self):
+        try:
+            return self.root.state() in ("withdrawn", "iconic")
+        except Exception:
+            return False
+
+    def _restore_trimmed_view_if_needed(self):
+        need_tree = getattr(self, "_tree_trimmed", False)
+        need_thumbs = getattr(self, "_thumbnails_trimmed", False)
+        if not (need_tree or need_thumbs):
+            return
+        self._tree_trimmed = False
+        self._thumbnails_trimmed = False
+        saved = getattr(self, "_saved_view_before_trim", None)
+        self._saved_view_before_trim = None
+        if need_tree:
+            self.refresh_folder_list(keep_selection=True)
+        self.refresh_tree_view(keep_selection=not need_tree, keep_yview=not need_tree)
+        if need_tree and saved:
+            selected_ids, yview = saved
+            try:
+                existing = [rid for rid in selected_ids if self.tree.exists(rid)]
+                if existing:
+                    self.tree.selection_set(*existing)
+                    self.tree.focus(existing[0])
+                    self._update_pin_ui()
+                if yview:
+                    self.tree.yview_moveto(yview[0])
+                    self._schedule_visible_thumbnails(delay_ms=10)
+            except Exception:
+                pass
+
     def _restore_window_from_tray(self):
         self._cancel_idle_memory_trim()
         self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
@@ -1046,9 +1096,7 @@ class ClipboardLoggerApp:
             self.root.focus_force()
         except Exception:
             pass
-        if getattr(self, "_thumbnails_trimmed", False):
-            self._thumbnails_trimmed = False
-            self.refresh_tree_view(keep_selection=True, keep_yview=True)
+        self._restore_trimmed_view_if_needed()
 
     def _cancel_idle_memory_trim(self):
         after_id = getattr(self, "_memory_trim_after_id", None)
@@ -1078,10 +1126,16 @@ class ClipboardLoggerApp:
         except Exception:
             return
 
+        children = ()
+        try:
+            children = tuple(self.tree.get_children())
+        except Exception:
+            children = ()
+
         had_thumbs = bool(self.thumbnail_cache)
         if had_thumbs:
             try:
-                for iid in self.tree.get_children():
+                for iid in children:
                     if self.tree.item(iid, "image"):
                         self.tree.item(iid, image="")
             except Exception:
@@ -1091,6 +1145,26 @@ class ClipboardLoggerApp:
                 self._attached_thumb_rows.clear()
             self._thumbnails_trimmed = True
 
+        # 隐藏到托盘待机时卸载 Treeview 行节点，释放 Tcl 对象堆内存
+        if children and hasattr(self.tree, "delete"):
+            try:
+                sel = tuple(self.tree.selection()) if hasattr(self.tree, "selection") else ()
+                yv = self.tree.yview() if hasattr(self.tree, "yview") else None
+                self._saved_view_before_trim = (sel, yv)
+            except Exception:
+                self._saved_view_before_trim = None
+            try:
+                self.tree.delete(*children)
+                if hasattr(self, "_image_row_paths"):
+                    self._image_row_paths.clear()
+                if hasattr(self, "_path_to_row_ids"):
+                    self._path_to_row_ids.clear()
+                if hasattr(self, "_attached_thumb_rows"):
+                    self._attached_thumb_rows.clear()
+                self._tree_trimmed = True
+            except Exception:
+                pass
+
         gc.collect()
         trim_process_working_set()
 
@@ -1099,9 +1173,7 @@ class ClipboardLoggerApp:
             return
         self._cancel_idle_memory_trim()
         self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
-        if getattr(self, "_thumbnails_trimmed", False):
-            self._thumbnails_trimmed = False
-            self.refresh_tree_view(keep_selection=True, keep_yview=True)
+        self._restore_trimmed_view_if_needed()
 
     def _request_quit(self):
         if self._quit_requested:
@@ -1942,8 +2014,11 @@ class ClipboardLoggerApp:
         )
         self.clipboard_history = result.history
         self._rebuild_record_index()
-        self.refresh_folder_list(keep_selection=True)
-        self.refresh_tree_view(keep_selection=False, keep_yview=True)
+        if getattr(self, "_tree_trimmed", False) and self._is_window_hidden():
+            self._schedule_idle_memory_trim()
+        else:
+            self.refresh_folder_list(keep_selection=True)
+            self.refresh_tree_view(keep_selection=False, keep_yview=True)
         self._bump_history_revision()
         self.save_log()
     
@@ -2436,7 +2511,12 @@ class ClipboardLoggerApp:
 
     def _open_repo_url(self, window=None):
         try:
-            webbrowser.open(APP_REPO_URL)
+            if os.name == "nt":
+                os.startfile(APP_REPO_URL)
+            else:
+                import webbrowser
+
+                webbrowser.open(APP_REPO_URL)
         except Exception as e:
             messagebox.showerror(
                 "错误", f"无法打开浏览器：{e}", parent=window or self.root
@@ -3900,8 +3980,11 @@ class ClipboardLoggerApp:
         self._rebuild_record_index()
         self._cleanup_removed_image_files(result.removed_image_filenames)
 
-        self.refresh_folder_list(keep_selection=True)
-        self.refresh_tree_view(keep_selection=False, keep_yview=True)
+        if getattr(self, "_tree_trimmed", False) and self._is_window_hidden():
+            self._schedule_idle_memory_trim()
+        else:
+            self.refresh_folder_list(keep_selection=True)
+            self.refresh_tree_view(keep_selection=False, keep_yview=True)
         self._bump_history_revision()
         self.save_log()
 
@@ -3912,17 +3995,16 @@ class ClipboardLoggerApp:
         images_dir = self.images_dir
         self._set_status_suffix(f"{reason}…")
 
+        # 仅保留浅列表快照（dedupe_all 为纯函数，不修改原记录），避免启动时复制数千条大字典
         snapshot = [
-            (idx, dict(rec))
-            for idx, rec in enumerate(list(self.clipboard_history))
-            if isinstance(rec, dict)
+            rec for rec in list(self.clipboard_history) if isinstance(rec, dict)
         ]
 
         def worker():
             record_hashes = {}
             try:
                 image_items = []
-                for _, rec in snapshot:
+                for rec in snapshot:
                     if rec.get("type") != "image":
                         continue
                     if rec.get("image_hash"):
@@ -3957,12 +4039,18 @@ class ClipboardLoggerApp:
                 logger.exception("全量去重补齐图片哈希失败")
 
             try:
-                snapshot_history = []
-                for _, rec in snapshot:
-                    rid = rec.get("id")
-                    if rid and rid in record_hashes:
-                        rec["image_hash"] = record_hashes[rid]
-                    snapshot_history.append(rec)
+                if record_hashes:
+                    snapshot_history = []
+                    for rec in snapshot:
+                        rid = rec.get("id")
+                        if rid and rid in record_hashes:
+                            updated = dict(rec)
+                            updated["image_hash"] = record_hashes[rid]
+                            snapshot_history.append(updated)
+                        else:
+                            snapshot_history.append(rec)
+                else:
+                    snapshot_history = snapshot
 
                 deduped = dedupe_rules.dedupe_all(snapshot_history)
                 new_history = deduped.history
@@ -3970,7 +4058,7 @@ class ClipboardLoggerApp:
                 has_changes = bool(deduped.changed or record_hashes)
             except Exception:
                 logger.exception("全量去重计算失败")
-                new_history = [rec for _, rec in snapshot]
+                new_history = snapshot
                 removed_image_files = []
                 has_changes = bool(record_hashes)
 

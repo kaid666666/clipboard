@@ -6,7 +6,7 @@
 
 一个面向 Windows 的本地剪贴板历史管理工具。使用 Python 与 Tkinter 构建，支持文本和图片记录、搜索、分类、去重、置顶、预览、导出、托盘运行及深浅主题；数据只保存在本机。
 
-**当前版本：v6.7.1** · [下载 Windows 版](https://github.com/kaid666666/clipboard/releases/latest)
+**当前版本：v6.8.0** · [下载 Windows 版](https://github.com/kaid666666/clipboard/releases/latest)
 
 > 隐私优先：项目不会上传剪贴板内容，也不会保存搜索词；运行日志、历史、图片和本地设置默认排除在版本控制之外。
 
@@ -34,7 +34,8 @@ clipboard_logger/
 │ create_icon.py - 创建默认图标的脚本
 │ requirements.txt - 项目依赖文件
 │ README.md - 说明文档
-├─ tests/ - 去重规则单元测试
+├─ tests/ - 自动化单元测试
+├─ packaging/ClipboardLogger.spec - 生产级精简单文件打包配置
 ├─ .github/workflows/ci.yml - Windows 多版本自动化测试
 ├─ docs/screenshots/ - 完全脱敏的产品界面截图
 ├─ clipboard_images/ - 运行时生成的图片目录
@@ -259,6 +260,12 @@ clipboard_logger/
 - [ ] 探索跨平台打包方案，以便在 macOS 和 Linux 等系统上也能更方便地使用。
 
 ## 版本历史
+
+### v6.8.0 (2026-12-27)
+
+- **打包体积直降 45%（17.08 MB → 9.39 MB）**：新增生产级精简打包配置 `packaging/ClipboardLogger.spec`（不依赖 UPX，避免杀软误报），精准剔除未使用的 `setuptools`、网络/异步标准库、OpenSSL（SHA-256 改走 Python 3.13 内置 `_sha2`）、Pillow 未用插件及 Tcl 全球时区/多国语言包。
+- **托盘待机内存大幅下降**：修复 64 位 Windows 下 `trim_process_working_set()` 的句柄类型截断缺陷并优先调用 `EmptyWorkingSet`；窗口隐藏到托盘 10 秒后卸载 Treeview 行节点释放 Tcl 堆，并在隐藏期间跳过无效 UI 重绘，恢复窗口自动还原选中项与滚动位置（2,900 条记录实测托盘待机主进程工作集降至约 3.3 MB，含引导进程合计约 12.1 MB）。
+- **启动去重减负**：后台全量去重改为浅列表快照，仅对需要补齐 `image_hash` 的条目做局部复制；新增 2 项回归测试（总计 72 项全部通过）。
 
 ### v6.7.1 (2026-12-27)
 
