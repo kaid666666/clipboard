@@ -1023,6 +1023,136 @@ def test_configure_handlers_ignore_child_and_width_only_storms():
     assert wrap_updates == [296]
 
 
+def test_image_display_text_uses_double_click_prompt():
+    app = type("App", (), {})()
+    app.current_folder_id = None
+    app.get_folder_name = lambda fid: "截图" if fid == "f1" else None
+
+    assert (
+        ClipboardLoggerApp._format_record_display_text(
+            app, {"type": "image", "content": "a.png"}
+        )
+        == "双击预览图片"
+    )
+    assert (
+        ClipboardLoggerApp._format_record_display_text(
+            app, {"type": "image", "content": "a.png", "pinned": True, "folder_id": "f1"}
+        )
+        == "【置顶】【截图】双击预览图片"
+    )
+
+
+def test_right_double_click_deletes_without_confirm_and_prevents_accidental_chain(monkeypatch):
+    clock = {"t": 100.0}
+    monkeypatch.setattr(clipboard_logger_gui.time, "monotonic", lambda: clock["t"])
+
+    calls = []
+    timers = {}
+    next_id = {"n": 0}
+
+    class FakeRoot:
+        def after(self, ms, fn):
+            next_id["n"] += 1
+            aid = f"t{next_id['n']}"
+            timers[aid] = fn
+            calls.append(("after", aid, ms))
+            return aid
+
+        def after_cancel(self, aid):
+            timers.pop(aid, None)
+            calls.append(("cancel", aid))
+
+    current_row = {"id": "r1"}
+    tree = type("Tree", (), {})()
+    tree.identify_row = lambda y: current_row["id"]
+    tree.selection_set = lambda rid: calls.append(("select", rid))
+    tree.focus = lambda rid: calls.append(("focus", rid))
+
+    app = type("App", (), {})()
+    app.root = FakeRoot()
+    app.tree = tree
+    app._context_menu_visible = False
+    app._context_menu_after_id = None
+    app._last_right_click = None
+    app._update_pin_ui = lambda: None
+    app._show_context_menu_now = lambda x, y: calls.append(("menu", (x, y)))
+    app._hide_context_menu = MethodType(ClipboardLoggerApp._hide_context_menu, app)
+    app._delete_record_by_id = lambda rid, confirm=True: calls.append(("delete", rid, confirm))
+    app.statusbar = type("S", (), {"config": lambda self, **kw: calls.append(("status", kw["text"]))})()
+    app._render_status_text = lambda s: s
+
+    ev = lambda x=10, y=20: type("E", (), {"x_root": x, "y_root": y, "y": 5})()
+
+    # 1. 单次右键：预约菜单，不删除
+    ClipboardLoggerApp.show_context_menu(app, ev())
+    assert not any(c[0] == "delete" for c in calls)
+    assert len(timers) == 1
+
+    # 2. 150ms 内右键同一行：取消菜单并无确认永久删除
+    clock["t"] += 0.15
+    ClipboardLoggerApp.show_context_menu(app, ev())
+    assert ("delete", "r1", False) in calls
+    assert timers == {}
+    assert app._last_right_click is None
+
+    # 3. 紧接着第 3 次右键（新顶上来的 r2）：不应连带删除 r2，只预约菜单
+    calls.clear()
+    current_row["id"] = "r2"
+    clock["t"] += 0.10
+    ClipboardLoggerApp.show_context_menu(app, ev())
+    assert not any(c[0] == "delete" for c in calls)
+    assert len(timers) == 1
+
+    # 4. 快速右键另一行 r3：不误删 r2 或 r3，而是取消 r2 菜单并预约 r3 菜单
+    current_row["id"] = "r3"
+    clock["t"] += 0.10
+    ClipboardLoggerApp.show_context_menu(app, ev())
+    assert not any(c[0] == "delete" for c in calls)
+    assert len(timers) == 1
+
+    # 5. 超时回调触发：正常弹出 r3 右键菜单
+    list(timers.values())[0]()
+    assert ("menu", (10, 20)) in calls
+
+
+def test_modern_vertical_scrollbar_enforces_visible_min_thumb_and_maps_drag():
+    import tkinter as tk
+
+    moved = []
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        sb = clipboard_logger_gui.ModernVerticalScrollbar(
+            root,
+            command=lambda *args: moved.append(args),
+            width=14,
+            min_thumb_height=44,
+        )
+        sb.place(x=0, y=0, width=14, height=400)
+        root.update_idletasks()
+
+        # 模拟 3000 行（可视占比仅 0.4%），滑块仍保持至少 44px 高度
+        sb.set(0.0, 0.004)
+        thumb_h = sb._thumb_bottom - sb._thumb_top
+        assert thumb_h >= 44
+
+        # 拖动滑块到底部：应精确映射到 1.0 - span
+        press_y = int(sb._thumb_top + 10)
+        sb._on_press(type("E", (), {"y": press_y})())
+        sb._on_drag(type("E", (), {"y": 400})())
+        sb._on_release(type("E", (), {"y": 400})())
+        assert moved
+        assert moved[-1][0] == "moveto"
+        assert abs(moved[-1][1] - (1.0 - 0.004)) < 1e-4
+
+        # 全部内容在一屏内时隐藏滑块
+        sb.set(0.0, 1.0)
+        assert sb._thumb_bottom - sb._thumb_top == 0
+    finally:
+        root.destroy()
+
+
+
 
 
 

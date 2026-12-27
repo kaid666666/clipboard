@@ -38,7 +38,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.8.1"
+APP_VERSION = "6.8.2"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
@@ -49,6 +49,7 @@ IDLE_MEMORY_TRIM_DELAY_MS = 10000
 EVENT_POLL_ACTIVE_MS = 100
 EVENT_POLL_IDLE_MS = 350
 CLIPBOARD_POLL_INTERVAL_SECONDS = 0.6
+RIGHT_DOUBLE_CLICK_MS = 300
 TREE_PANE_MINSIZE = 420
 SIDE_PANE_MINSIZE = 236
 SIDE_PANE_DEFAULT_WIDTH = 264
@@ -110,6 +111,192 @@ def trim_process_working_set():
         )
     except (AttributeError, OSError):
         return False
+
+
+class ModernVerticalScrollbar(tk.Canvas):
+    """高对比度圆角胶囊垂直滚动条，保证海量记录下仍具备清晰易见的最小滑块高度。"""
+
+    def __init__(self, master, *, command=None, width=14, min_thumb_height=44, **kwargs):
+        self._command = command
+        self._bar_width = int(width)
+        self._min_thumb_height = int(min_thumb_height)
+        self._first = 0.0
+        self._last = 1.0
+        self._thumb_top = 0.0
+        self._thumb_bottom = 0.0
+        self._dragging = False
+        self._drag_offset = 0.0
+        self._hovering = False
+        self._colors = {
+            "trough": "#e8eef5",
+            "thumb": "#64748b",
+            "hover": "#475569",
+            "pressed": "#2563eb",
+        }
+        super().__init__(
+            master,
+            width=self._bar_width,
+            bd=0,
+            highlightthickness=0,
+            relief="flat",
+            bg=self._colors["trough"],
+            cursor="hand2",
+            **kwargs,
+        )
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<MouseWheel>", self._on_mousewheel)
+
+    def apply_colors(self, *, trough, thumb, hover, pressed):
+        self._colors = {
+            "trough": trough,
+            "thumb": thumb,
+            "hover": hover,
+            "pressed": pressed,
+        }
+        try:
+            self.configure(bg=trough)
+        except Exception:
+            pass
+        self._redraw()
+
+    def set(self, first, last):
+        try:
+            f = max(0.0, min(1.0, float(first)))
+            l = max(f, min(1.0, float(last)))
+        except (TypeError, ValueError):
+            return
+        if abs(f - self._first) < 1e-6 and abs(l - self._last) < 1e-6 and self.find_withtag("thumb"):
+            return
+        self._first = f
+        self._last = l
+        self._redraw()
+
+    def _compute_geometry(self):
+        try:
+            h = int(self.winfo_height())
+            w = int(self.winfo_width())
+        except Exception:
+            return None
+        if w <= 1:
+            w = self._bar_width
+        if h <= 4:
+            return None
+        span = max(0.0, min(1.0, self._last - self._first))
+        if span >= 0.9999:
+            return None
+        pad_y = 3
+        track_h = max(1, h - 2 * pad_y)
+        min_thumb = min(self._min_thumb_height, max(18, track_h // 3))
+        thumb_h = min(track_h, max(min_thumb, int(round(track_h * span))))
+        max_travel = max(1, track_h - thumb_h)
+        ratio = max(0.0, min(1.0, self._first / max(1e-9, 1.0 - span)))
+        top = pad_y + ratio * max_travel
+        bottom = top + thumb_h
+        return (w, pad_y, thumb_h, max_travel, span, top, bottom)
+
+    def _redraw(self):
+        try:
+            self.delete("thumb")
+        except Exception:
+            return
+        geom = self._compute_geometry()
+        if geom is None:
+            self._thumb_top = 0.0
+            self._thumb_bottom = 0.0
+            return
+        w, _pad_y, _thumb_h, _max_travel, _span, top, bottom = geom
+        self._thumb_top = top
+        self._thumb_bottom = bottom
+
+        if self._dragging:
+            color = self._colors["pressed"]
+        elif self._hovering:
+            color = self._colors["hover"]
+        else:
+            color = self._colors["thumb"]
+
+        pad_x = 2
+        x0 = pad_x
+        x1 = max(x0 + 4, w - pad_x)
+        d = min(x1 - x0, bottom - top)
+        self.create_oval(x0, top, x1, top + d, fill=color, outline="", tags="thumb")
+        self.create_oval(x0, bottom - d, x1, bottom, fill=color, outline="", tags="thumb")
+        if bottom - top > d:
+            self.create_rectangle(
+                x0, top + d / 2.0, x1, bottom - d / 2.0, fill=color, outline="", tags="thumb"
+            )
+
+    def _moveto_from_top(self, desired_top, geom):
+        _w, pad_y, _thumb_h, max_travel, span, _top, _bottom = geom
+        clamped_top = max(float(pad_y), min(float(pad_y + max_travel), float(desired_top)))
+        ratio = (clamped_top - pad_y) / max_travel
+        target_first = max(0.0, min(1.0 - span, ratio * (1.0 - span)))
+        if self._command:
+            try:
+                self._command("moveto", target_first)
+            except Exception:
+                pass
+
+    def _on_press(self, event):
+        geom = self._compute_geometry()
+        if geom is None:
+            return "break"
+        _w, _pad_y, thumb_h, _max_travel, _span, top, bottom = geom
+        self._dragging = True
+        if top <= event.y <= bottom:
+            self._drag_offset = event.y - top
+        else:
+            self._drag_offset = thumb_h / 2.0
+            self._moveto_from_top(event.y - self._drag_offset, geom)
+        self._redraw()
+        return "break"
+
+    def _on_drag(self, event):
+        if not self._dragging:
+            return
+        geom = self._compute_geometry()
+        if geom is None:
+            return
+        self._moveto_from_top(event.y - self._drag_offset, geom)
+
+    def _on_release(self, event):
+        if not self._dragging:
+            return
+        self._dragging = False
+        self._hovering = self._thumb_top <= event.y <= self._thumb_bottom
+        self._redraw()
+
+    def _on_motion(self, event):
+        if self._dragging:
+            return
+        now_hover = self._thumb_top <= event.y <= self._thumb_bottom
+        if now_hover != self._hovering:
+            self._hovering = now_hover
+            self._redraw()
+
+    def _on_leave(self, _event):
+        if not self._dragging and self._hovering:
+            self._hovering = False
+            self._redraw()
+
+    def _on_mousewheel(self, event):
+        if not self._command:
+            return
+        delta = getattr(event, "delta", 0)
+        if not delta:
+            return
+        steps = -3 if delta > 0 else 3
+        try:
+            self._command("scroll", steps, "units")
+        except Exception:
+            pass
+        return "break"
+
 
 class ClipboardLoggerApp:
     def __init__(self, root, *, autostart_launch=False):
@@ -276,9 +463,10 @@ class ClipboardLoggerApp:
                 "pill_err_bg": "#fee2e2",
                 "pill_err_fg": "#b91c1c",
                 "thumb_bg": "#f1f5f9",
-                "scroll_trough": "#f1f5f9",
-                "scroll_thumb": "#cbd5e1",
-                "scroll_thumb_hover": "#94a3b8",
+                "scroll_trough": "#e8eef5",
+                "scroll_thumb": "#64748b",
+                "scroll_thumb_hover": "#475569",
+                "scroll_thumb_pressed": "#2563eb",
             },
             "dark": {
                 "bg": "#0f172a",
@@ -318,8 +506,9 @@ class ClipboardLoggerApp:
                 "pill_err_fg": "#fca5a5",
                 "thumb_bg": "#273549",
                 "scroll_trough": "#0f172a",
-                "scroll_thumb": "#334155",
-                "scroll_thumb_hover": "#475569",
+                "scroll_thumb": "#64748b",
+                "scroll_thumb_hover": "#94a3b8",
+                "scroll_thumb_pressed": "#3b82f6",
             },
         }
         self._hover_buttons = []
@@ -340,6 +529,8 @@ class ClipboardLoggerApp:
         self._event_poll_interval_ms = EVENT_POLL_ACTIVE_MS
         self._save_log_after_id = None
         self._context_menu_visible = False
+        self._context_menu_after_id = None
+        self._last_right_click = None
         self._history_revision = 0
         self._status_suffix = ""
         self._startup_dedup_started = False
@@ -668,8 +859,8 @@ class ClipboardLoggerApp:
         self.btn_scroll_top.pack(side="top", pady=(0, 1))
         self._register_hover_button(self.btn_scroll_top, role="ghost")
 
-        self.tree_scrollbar = ttk.Scrollbar(
-            self.scroll_frame, orient="vertical", command=self.tree.yview
+        self.tree_scrollbar = ModernVerticalScrollbar(
+            self.scroll_frame, command=self.tree.yview, width=14, min_thumb_height=44
         )
         self.tree.configure(yscrollcommand=self._on_tree_yscroll)
         self.tree_scrollbar.pack(side="top", fill="y", expand=True)
@@ -872,14 +1063,15 @@ class ClipboardLoggerApp:
 
         self.side_help_hint = tk.Label(
             self.side_panel_inner,
-            text="双击预览 · Ctrl+F 搜索 · F1 快捷键",
+            text="双击预览 · 右键双击删 · F1 快捷键",
             anchor="w",
             font=preset["help_font"],
         )
         self.side_help_hint.pack(fill="x", pady=(6, 2), padx=2)
         
-        # 绑定右键菜单
+        # 绑定右键：单击打开菜单，双击同一条记录无需确认直接永久删除
         self.tree.bind("<Button-3>", self.show_context_menu)
+        self.tree.bind("<Double-3>", lambda _e: "break")
         
         # 绑定双击事件
         self.tree.bind("<Double-1>", self.show_content_preview)
@@ -1871,31 +2063,55 @@ class ClipboardLoggerApp:
         except Exception:
             pass
 
-        # ttk 滚动条配色
+        # 滚动条配色（主列表高对比度圆角胶囊滑块 + 预览弹窗 ttk 滚动条）
+        try:
+            if hasattr(self, "tree_scrollbar") and hasattr(self.tree_scrollbar, "apply_colors"):
+                self.tree_scrollbar.apply_colors(
+                    trough=theme["scroll_trough"],
+                    thumb=theme["scroll_thumb"],
+                    hover=theme["scroll_thumb_hover"],
+                    pressed=theme["scroll_thumb_pressed"],
+                )
+        except Exception:
+            pass
         try:
             self.style.configure(
                 "Vertical.TScrollbar",
                 background=theme["scroll_thumb"],
                 troughcolor=theme["scroll_trough"],
-                bordercolor=theme["scroll_trough"],
-                lightcolor=theme["scroll_trough"],
-                darkcolor=theme["scroll_trough"],
-                arrowcolor=theme["muted_fg"],
+                bordercolor=theme["scroll_thumb"],
+                lightcolor=theme["scroll_thumb"],
+                darkcolor=theme["scroll_thumb"],
+                arrowcolor=theme["fg"],
+                arrowsize=15,
+                gripcount=0,
                 relief="flat",
             )
             self.style.map(
                 "Vertical.TScrollbar",
-                background=[("active", theme["scroll_thumb_hover"])],
+                background=[
+                    ("pressed", theme["scroll_thumb_pressed"]),
+                    ("active", theme["scroll_thumb_hover"]),
+                ],
             )
             self.style.configure(
                 "Horizontal.TScrollbar",
                 background=theme["scroll_thumb"],
                 troughcolor=theme["scroll_trough"],
-                bordercolor=theme["scroll_trough"],
-                lightcolor=theme["scroll_trough"],
-                darkcolor=theme["scroll_trough"],
-                arrowcolor=theme["muted_fg"],
+                bordercolor=theme["scroll_thumb"],
+                lightcolor=theme["scroll_thumb"],
+                darkcolor=theme["scroll_thumb"],
+                arrowcolor=theme["fg"],
+                arrowsize=15,
+                gripcount=0,
                 relief="flat",
+            )
+            self.style.map(
+                "Horizontal.TScrollbar",
+                background=[
+                    ("pressed", theme["scroll_thumb_pressed"]),
+                    ("active", theme["scroll_thumb_hover"]),
+                ],
             )
         except Exception:
             pass
@@ -2190,7 +2406,7 @@ class ClipboardLoggerApp:
             "- Ctrl+F：聚焦搜索；F5：刷新；Ctrl+Q：退出\n"
             "- Enter/双击：预览；Ctrl+C：复制选中\n"
             "- Ctrl+P：切换置顶；Delete：确认后删除\n"
-            "- 右键：打开安全操作菜单\n"
+            "- 右键单击：打开操作菜单；右键双击：无需确认永久删除\n"
             "- 置顶：置顶内容会显示在最上方\n"
             "- 拖动条目到右侧文件夹：完成归类\n"
             "- 托盘：左键图标切换显示/隐藏，右键可退出\n"
@@ -2550,7 +2766,7 @@ class ClipboardLoggerApp:
         if record_type == "image":
             if image_exists is False:
                 return f"{prefix}[图片文件已丢失] {record.get('content', '')}"
-            return f"{prefix}点击预览图片"
+            return f"{prefix}双击预览图片"
 
         return f"{prefix}{self.format_content_for_display(record.get('content', ''))}"
 
@@ -2628,7 +2844,7 @@ class ClipboardLoggerApp:
             "Delete　确认删除选中记录\n"
             "F5　刷新列表\n"
             "Ctrl+Q　完全退出程序\n\n"
-            "双击记录可以预览；拖动记录到右侧文件夹可以归类。"
+            "左键双击记录可以预览；右键双击记录无需确认直接永久删除；拖动记录到右侧文件夹可以归类。"
         )
 
     def show_shortcuts_help(self):
@@ -3363,8 +3579,19 @@ class ClipboardLoggerApp:
         except Exception as e:
             messagebox.showerror("错误", f"导出文本失败：{e}", parent=self.root)
 
+    def _cancel_pending_context_menu(self):
+        after_id = getattr(self, "_context_menu_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._context_menu_after_id = None
+
     def _hide_context_menu(self, event=None):
-        if not self._context_menu_visible:
+        ClipboardLoggerApp._cancel_pending_context_menu(self)
+        self._last_right_click = None
+        if not getattr(self, "_context_menu_visible", False):
             return
         try:
             self.context_menu.unpost()
@@ -3378,10 +3605,52 @@ class ClipboardLoggerApp:
             self._hide_context_menu()
             return "break"
 
+        now = time.monotonic()
+        last_click = getattr(self, "_last_right_click", None)
+        if (
+            last_click
+            and last_click[0] == row_id
+            and (now - last_click[1]) * 1000.0 <= RIGHT_DOUBLE_CLICK_MS
+        ):
+            # 同一条记录在双击间隔内再次右击：取消待弹出的菜单，无需确认直接永久删除
+            ClipboardLoggerApp._cancel_pending_context_menu(self)
+            self._hide_context_menu()
+            self._last_right_click = None
+            self._delete_record_by_id(row_id, confirm=False)
+            if hasattr(self, "statusbar"):
+                try:
+                    render = getattr(self, "_render_status_text", lambda s: s)
+                    self.statusbar.config(text=render("已永久删除选中记录"))
+                except Exception:
+                    pass
+            return "break"
+
+        ClipboardLoggerApp._cancel_pending_context_menu(self)
+        if getattr(self, "_context_menu_visible", False):
+            try:
+                self.context_menu.unpost()
+            except Exception:
+                pass
+            self._context_menu_visible = False
+
         self.tree.selection_set(row_id)
         self.tree.focus(row_id)
         self._update_pin_ui()
-        self._show_context_menu_now(event.x_root, event.y_root)
+        self._last_right_click = (row_id, now)
+
+        x_root, y_root = event.x_root, event.y_root
+        root = getattr(self, "root", None)
+        if hasattr(root, "after"):
+            def _open_delayed():
+                self._context_menu_after_id = None
+                self._last_right_click = None
+                self._show_context_menu_now(x_root, y_root)
+
+            self._context_menu_after_id = root.after(
+                RIGHT_DOUBLE_CLICK_MS, _open_delayed
+            )
+        else:
+            self._show_context_menu_now(x_root, y_root)
         return "break"
 
     def _show_context_menu_now(self, x_root, y_root):
