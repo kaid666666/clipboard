@@ -1332,6 +1332,68 @@ def test_monitor_clipboard_uses_text_hash_instead_of_retaining_large_string(monk
     assert isinstance(app._previous_text_hash, bytes) and len(app._previous_text_hash) == 32
 
 
+def test_streaming_image_hash_matches_full_rgba_hash_bit_for_bit():
+    from PIL import Image
+
+    app = type("App", (), {})()
+    for mode, size in [("RGB", (800, 600)), ("RGBA", (700, 500)), ("L", (640, 480))]:
+        img = Image.new(mode, size)
+        px = img.load()
+        for y in range(0, size[1], 17):
+            for x in range(0, size[0], 19):
+                if mode == "RGB":
+                    px[x, y] = ((x * 3) % 256, (y * 5) % 256, ((x + y) * 7) % 256)
+                elif mode == "RGBA":
+                    px[x, y] = ((x * 3) % 256, (y * 5) % 256, ((x + y) * 7) % 256, 200)
+                else:
+                    px[x, y] = (x + y) % 256
+        expected = hashlib.sha256(
+            f"{size[0]}x{size[1]}".encode("utf-8") + img.convert("RGBA").tobytes()
+        ).hexdigest()
+        actual = ClipboardLoggerApp._compute_image_hash_from_pil(app, img)
+        assert actual == expected
+        img.close()
+
+
+def test_write_log_o1_fast_path_avoids_full_tree_rebuild_and_dedupes_duplicates():
+    full_refreshes = []
+    inc_inserts = []
+
+    app = type("App", (), {})()
+    app.clipboard_history = [
+        {"id": "r1", "type": "text", "content": "existing", "timestamp": "2026-12-27 10:00:00", "pinned": False, "folder_id": None}
+    ]
+    app._history_revision = 1
+    app._last_clean_dedup_revision = 1
+    app._tree_trimmed = False
+    app._is_window_hidden = lambda: False
+    app._now_timestamp = lambda: "2026-12-28 02:30:00"
+    app._bump_history_revision = lambda: setattr(app, "_history_revision", app._history_revision + 1)
+    app.save_log = lambda: None
+    app.refresh_folder_list = lambda **kw: full_refreshes.append("folders")
+    app.refresh_tree_view = lambda **kw: full_refreshes.append("tree")
+    app._apply_incremental_new_record_ui = lambda rec: inc_inserts.append(rec["content"])
+    app._rebuild_record_index = MethodType(ClipboardLoggerApp._rebuild_record_index, app)
+    app._is_record_index_synced = MethodType(ClipboardLoggerApp._is_record_index_synced, app)
+    app._index_add_record = MethodType(ClipboardLoggerApp._index_add_record, app)
+
+    app._rebuild_record_index()
+
+    # 1. 全新文本走 O(1) 快路径：仅增量插入 1 行，不触发全量 refresh_tree_view
+    ClipboardLoggerApp.write_log(app, "brand new text")
+    assert inc_inserts == ["brand new text"]
+    assert full_refreshes == []
+    assert len(app.clipboard_history) == 2
+
+    # 2. 重复文本命中哈希索引：回退完整去重规则，保持总条数为 2 并更新时间戳
+    ClipboardLoggerApp.write_log(app, "existing")
+    assert len(app.clipboard_history) == 2
+    assert "tree" in full_refreshes
+    matched = [r for r in app.clipboard_history if r["content"] == "existing"]
+    assert len(matched) == 1 and matched[0]["timestamp"] == "2026-12-28 02:30:00"
+
+
+
 
 
 

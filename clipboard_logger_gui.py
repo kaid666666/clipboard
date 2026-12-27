@@ -38,7 +38,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.9.0"
+APP_VERSION = "6.10.0"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
@@ -46,8 +46,9 @@ MONO_FONT = "Consolas" if sys.platform == "win32" else "TkFixedFont"
 THUMBNAIL_CACHE_MAX_SIZE = 160
 THUMBNAIL_VIEWPORT_BUFFER = 20
 IDLE_MEMORY_TRIM_DELAY_MS = 2500
-HIDDEN_POST_SAVE_TRIM_DELAY_MS = 1200
+HIDDEN_POST_SAVE_TRIM_DELAY_MS = 400
 VISIBLE_IDLE_TRIM_DELAY_MS = 10000
+SAVE_LOG_DEBOUNCE_MS = 1200
 EVENT_POLL_ACTIVE_MS = 100
 EVENT_POLL_IDLE_MS = 600
 CLIPBOARD_POLL_INTERVAL_SECONDS = 0.6
@@ -558,6 +559,12 @@ class ClipboardLoggerApp:
         self.tray_icon = None
         self.clipboard_history = []
         self._record_by_id = {}
+        self._text_hash_to_ids = {}
+        self._image_hash_to_ids = {}
+        self._missing_image_hash_ids = set()
+        self._folder_counts = {}
+        self._uncategorized_count = 0
+        self._index_synced_len = 0
         self._refresh_tree_after_id = None
         self._refresh_folders_after_id = None
         self._event_queue: "queue.Queue[dict]" = queue.Queue()
@@ -1209,30 +1216,34 @@ class ClipboardLoggerApp:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _compute_image_hash_from_pil(self, pil_img: Image.Image):
-        img = None
-        owned = False
-        payload = None
+        """流式分条带计算 RGBA 像素 SHA-256（与整图转 RGBA 后哈希逐比特一致，大幅压低 4K 截图峰值内存）。"""
         try:
-            if pil_img.mode == "RGBA":
-                img = pil_img
-            else:
-                img = pil_img.convert("RGBA")
-                owned = True
-            w, h = img.size
-            payload = img.tobytes()
+            w, h = pil_img.size
             hsh = hashlib.sha256()
             hsh.update(f"{w}x{h}".encode("utf-8"))
-            hsh.update(payload)
+            max_strip_pixels = 262144  # 约 1 MB RGBA 缓冲
+            if w * h <= max_strip_pixels:
+                rgba = pil_img if pil_img.mode == "RGBA" else pil_img.convert("RGBA")
+                payload = rgba.tobytes()
+                hsh.update(payload)
+                del payload
+                if rgba is not pil_img:
+                    rgba.close()
+            else:
+                strip_rows = max(1, min(256, (max_strip_pixels + w - 1) // max(1, w)))
+                for y0 in range(0, h, strip_rows):
+                    y1 = min(h, y0 + strip_rows)
+                    crop = pil_img.crop((0, y0, w, y1))
+                    rgba = crop if crop.mode == "RGBA" else crop.convert("RGBA")
+                    payload = rgba.tobytes()
+                    hsh.update(payload)
+                    del payload
+                    if rgba is not crop:
+                        rgba.close()
+                    crop.close()
             return hsh.hexdigest()
         except Exception:
             return None
-        finally:
-            del payload
-            if owned and img is not None:
-                try:
-                    img.close()
-                except Exception:
-                    pass
 
     def _compute_image_hash_from_file(self, img_path: str):
         try:
@@ -2489,17 +2500,49 @@ class ClipboardLoggerApp:
             return
 
         now_ts = self._now_timestamp()
-        result = dedupe_rules.apply_new_text(
-            self.clipboard_history,
-            content=str(content),
-            now_ts=now_ts,
-            uuid_fn=lambda: str(uuid.uuid4()),
-        )
-        self.clipboard_history = result.history
-        self._rebuild_record_index()
+        content_str = str(content)
+        text_hash = ClipboardLoggerApp._hash_text(content_str)
+        fast_created_record = None
+
+        # O(1) 零扫描快路径：索引同步且确认新文本在历史中不存在时，避免遍历数千条冷历史字典
+        if (
+            text_hash is not None
+            and hasattr(self, "_is_record_index_synced")
+            and self._is_record_index_synced()
+            and text_hash not in self._text_hash_to_ids
+        ):
+            new_id = str(uuid.uuid4())
+            fast_created_record = {
+                "id": new_id,
+                "timestamp": now_ts,
+                "content": content_str,
+                "type": "text",
+                "pinned": False,
+                "folder_id": None,
+            }
+            self.clipboard_history.append(fast_created_record)
+            self._index_add_record(fast_created_record, text_hash=text_hash)
+        else:
+            result = dedupe_rules.apply_new_text(
+                self.clipboard_history,
+                content=content_str,
+                now_ts=now_ts,
+                uuid_fn=lambda: str(uuid.uuid4()),
+            )
+            self.clipboard_history = result.history
+            self._rebuild_record_index()
+            if (
+                len(result.created_ids) == 1
+                and not result.updated_ids
+                and not result.removed_ids
+            ):
+                fast_created_record = self._record_by_id.get(result.created_ids[0])
+
         if self._is_window_hidden():
             self._tree_trimmed = True
             self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
+        elif fast_created_record is not None and not getattr(self, "_tree_trimmed", False):
+            self._apply_incremental_new_record_ui(fast_created_record)
         else:
             self.refresh_folder_list(keep_selection=True)
             self.refresh_tree_view(keep_selection=False, keep_yview=True)
@@ -2561,11 +2604,187 @@ class ClipboardLoggerApp:
         }
 
     def _rebuild_record_index(self):
-        self._record_by_id = {
-            record.get("id"): record
-            for record in getattr(self, "clipboard_history", [])
-            if isinstance(record, dict) and record.get("id")
-        }
+        record_by_id = {}
+        text_hash_to_ids = {}
+        image_hash_to_ids = {}
+        missing_image_hash_ids = set()
+        folder_counts = {}
+        uncategorized_count = 0
+
+        history = getattr(self, "clipboard_history", []) or []
+        for record in history:
+            if not isinstance(record, dict):
+                continue
+            rid = record.get("id")
+            if rid:
+                record_by_id[rid] = record
+            fid = record.get("folder_id")
+            if fid:
+                folder_counts[fid] = folder_counts.get(fid, 0) + 1
+            else:
+                uncategorized_count += 1
+            rec_type = record.get("type") or "text"
+            if rec_type == "text" and rid:
+                th = ClipboardLoggerApp._hash_text(record.get("content", ""))
+                if th is not None:
+                    text_hash_to_ids.setdefault(th, set()).add(rid)
+            elif rec_type == "image" and rid:
+                ih = record.get("image_hash")
+                if ih:
+                    image_hash_to_ids.setdefault(str(ih), set()).add(rid)
+                elif record.get("content"):
+                    missing_image_hash_ids.add(rid)
+
+        self._record_by_id = record_by_id
+        self._text_hash_to_ids = text_hash_to_ids
+        self._image_hash_to_ids = image_hash_to_ids
+        self._missing_image_hash_ids = missing_image_hash_ids
+        self._folder_counts = folder_counts
+        self._uncategorized_count = uncategorized_count
+        self._index_synced_len = len(history)
+
+    def _is_record_index_synced(self):
+        history = getattr(self, "clipboard_history", None)
+        if not isinstance(history, list):
+            return False
+        return (
+            hasattr(self, "_text_hash_to_ids")
+            and hasattr(self, "_image_hash_to_ids")
+            and getattr(self, "_index_synced_len", -1) == len(history)
+            and len(getattr(self, "_record_by_id", {})) == len(history)
+        )
+
+    def _index_add_record(self, record, *, text_hash=None):
+        if not isinstance(record, dict):
+            return
+        rid = record.get("id")
+        if rid:
+            self._record_by_id[rid] = record
+        fid = record.get("folder_id")
+        if fid:
+            self._folder_counts[fid] = self._folder_counts.get(fid, 0) + 1
+        else:
+            self._uncategorized_count = int(getattr(self, "_uncategorized_count", 0)) + 1
+        rec_type = record.get("type") or "text"
+        if rec_type == "text" and rid:
+            th = text_hash if text_hash is not None else ClipboardLoggerApp._hash_text(record.get("content", ""))
+            if th is not None:
+                self._text_hash_to_ids.setdefault(th, set()).add(rid)
+        elif rec_type == "image" and rid:
+            ih = record.get("image_hash")
+            if ih:
+                self._image_hash_to_ids.setdefault(str(ih), set()).add(rid)
+            elif record.get("content"):
+                self._missing_image_hash_ids.add(rid)
+        self._index_synced_len = len(getattr(self, "clipboard_history", []))
+
+    def _index_remove_record(self, record):
+        if not isinstance(record, dict):
+            self._index_synced_len = -1
+            return
+        rid = record.get("id")
+        if rid and hasattr(self, "_record_by_id"):
+            self._record_by_id.pop(rid, None)
+        fid = record.get("folder_id")
+        if hasattr(self, "_folder_counts"):
+            if fid:
+                cur = self._folder_counts.get(fid, 0)
+                if cur <= 1:
+                    self._folder_counts.pop(fid, None)
+                else:
+                    self._folder_counts[fid] = cur - 1
+            else:
+                self._uncategorized_count = max(0, int(getattr(self, "_uncategorized_count", 0)) - 1)
+        rec_type = record.get("type") or "text"
+        if rec_type == "text" and rid and hasattr(self, "_text_hash_to_ids"):
+            th = ClipboardLoggerApp._hash_text(record.get("content", ""))
+            if th is not None and th in self._text_hash_to_ids:
+                self._text_hash_to_ids[th].discard(rid)
+                if not self._text_hash_to_ids[th]:
+                    self._text_hash_to_ids.pop(th, None)
+        elif rec_type == "image" and rid:
+            ih = record.get("image_hash")
+            if ih and hasattr(self, "_image_hash_to_ids") and str(ih) in self._image_hash_to_ids:
+                self._image_hash_to_ids[str(ih)].discard(rid)
+                if not self._image_hash_to_ids[str(ih)]:
+                    self._image_hash_to_ids.pop(str(ih), None)
+            if hasattr(self, "_missing_image_hash_ids"):
+                self._missing_image_hash_ids.discard(rid)
+        self._index_synced_len = len(getattr(self, "clipboard_history", []))
+
+    def _update_folder_counts_incrementally_ui(self):
+        if not hasattr(self, "folder_listbox") or not hasattr(self, "_folder_list_ids"):
+            return False
+        if len(self._folder_list_ids) < 2:
+            return False
+        if self._folder_list_ids[0] is not None or self._folder_list_ids[1] != UNCATEGORIZED_FOLDER_ID:
+            return False
+        try:
+            sel = self.folder_listbox.curselection()
+            total = len(self.clipboard_history)
+            uncat = int(getattr(self, "_uncategorized_count", 0))
+            self.folder_listbox.delete(0, 1)
+            self.folder_listbox.insert(0, f"全部 ({total})")
+            self.folder_listbox.insert(1, f"未分类 ({uncat})")
+            if sel:
+                self.folder_listbox.selection_clear(0, tk.END)
+                self.folder_listbox.selection_set(int(sel[0]))
+                self.folder_listbox.activate(int(sel[0]))
+            return True
+        except Exception:
+            return False
+
+    def _apply_incremental_new_record_ui(self, record):
+        """单条全新记录 O(1) 增量插入列表与计数更新，避免复制瞬间重建数千行 Treeview。"""
+        if not self._update_folder_counts_incrementally_ui():
+            self.refresh_folder_list(keep_selection=True)
+        query = self._get_filter_query()
+        visible = self._is_record_visible(record, query=query)
+        try:
+            children = self.tree.get_children()
+        except Exception:
+            self.refresh_tree_view(keep_selection=False, keep_yview=True)
+            return
+
+        if visible:
+            sort_mode = self.sort_var.get() if hasattr(self, "sort_var") else "置顶优先"
+            if sort_mode == "最早优先":
+                insert_pos = "end"
+                row_idx = len(children)
+            elif sort_mode == "最新优先":
+                insert_pos = 0
+                row_idx = 0
+            else:
+                # 置顶优先：新记录未置顶，插入在所有置顶行之后（通常 0~5 行）
+                idx = 0
+                for cid in children:
+                    rec = self._record_by_id.get(cid)
+                    if rec and rec.get("pinned"):
+                        idx += 1
+                    else:
+                        break
+                insert_pos = idx
+                row_idx = idx
+            # 保持与下一行交替的斑马纹配色
+            if isinstance(insert_pos, int) and insert_pos < len(children):
+                try:
+                    next_tags = self.tree.item(children[insert_pos], "tags") or ()
+                    if "even" in next_tags:
+                        row_idx = 1
+                    elif "odd" in next_tags:
+                        row_idx = 0
+                except Exception:
+                    pass
+            self._insert_record_row(
+                record, check_visible=False, row_index=row_idx, insert_index=insert_pos
+            )
+            visible_count = len(children) + 1
+            if record.get("type") == "image":
+                self._schedule_visible_thumbnails(delay_ms=20)
+        else:
+            visible_count = len(children)
+        self._update_tree_overview(visible_count)
+        self._update_pin_ui()
 
     def load_folders(self):
         """加载并迁移文件夹配置。"""
@@ -2909,7 +3128,7 @@ class ClipboardLoggerApp:
             logger.warning("拒绝访问不安全的图片路径: %s", filename)
             return None
 
-    def _insert_record_row(self, record, *, check_visible=True, row_index=0):
+    def _insert_record_row(self, record, *, check_visible=True, row_index=0, insert_index="end"):
         if not record:
             return
         record_id = record.get("id")
@@ -2943,7 +3162,7 @@ class ClipboardLoggerApp:
                     self._attached_thumb_rows.add(record_id)
             self.tree.insert(
                 "",
-                "end",
+                insert_index,
                 iid=record_id,
                 text="",
                 image=cached_thumb,
@@ -2955,7 +3174,7 @@ class ClipboardLoggerApp:
         display_text = self._format_record_display_text(record)
         self.tree.insert(
             "",
-            "end",
+            insert_index,
             iid=record_id,
             values=(type_label, timestamp, display_text),
             tags=tags,
@@ -4315,11 +4534,15 @@ class ClipboardLoggerApp:
         self._delete_record_by_id(selected_item[0], confirm=True)
 
     def delete_record(self, record_id):
+        removed = self._record_by_id.get(record_id) if hasattr(self, "_record_by_id") else None
         # 从历史记录中删除
         self.clipboard_history = [record for record in self.clipboard_history 
                                 if record.get("id") != record_id]
-        if hasattr(self, "_record_by_id"):
+        if removed is not None and hasattr(self, "_index_remove_record"):
+            self._index_remove_record(removed)
+        elif hasattr(self, "_record_by_id"):
             self._record_by_id.pop(record_id, None)
+            self._index_synced_len = -1
         # 保存到文件
         self._bump_history_revision()
         self.save_log()
@@ -4334,7 +4557,7 @@ class ClipboardLoggerApp:
             except Exception:
                 pass
 
-        self._save_log_after_id = self.root.after(500, self._write_log_file_atomic)
+        self._save_log_after_id = self.root.after(SAVE_LOG_DEBOUNCE_MS, self._write_log_file_atomic)
 
     def _write_log_file_atomic(self):
         self._save_log_after_id = None
@@ -4424,41 +4647,56 @@ class ClipboardLoggerApp:
         images_dir = self.images_dir
 
         missing_hash_items = []
-        for rec in list(getattr(self, "clipboard_history", []) or []):
-            if not isinstance(rec, dict) or rec.get("type") != "image":
-                continue
-            if rec.get("image_hash"):
-                continue
-            rid = rec.get("id")
-            fname = rec.get("content")
-            if rid and fname:
-                try:
-                    path = image_store.resolve_image_path(images_dir, fname)
-                except ValueError:
-                    logger.warning("跳过不安全的历史图片路径: %s", fname)
+        if hasattr(self, "_is_record_index_synced") and self._is_record_index_synced():
+            # O(1) 读取缺失哈希图片集合，零全量扫描
+            for rid in list(getattr(self, "_missing_image_hash_ids", ())):
+                rec = self._record_by_id.get(rid)
+                fname = rec.get("content") if isinstance(rec, dict) else None
+                if rid and fname:
+                    try:
+                        path = image_store.resolve_image_path(images_dir, fname)
+                    except ValueError:
+                        logger.warning("跳过不安全的历史图片路径: %s", fname)
+                        continue
+                    missing_hash_items.append((rid, str(path)))
+        else:
+            for rec in list(getattr(self, "clipboard_history", []) or []):
+                if not isinstance(rec, dict) or rec.get("type") != "image":
                     continue
-                missing_hash_items.append((rid, str(path)))
+                if rec.get("image_hash"):
+                    continue
+                rid = rec.get("id")
+                fname = rec.get("content")
+                if rid and fname:
+                    try:
+                        path = image_store.resolve_image_path(images_dir, fname)
+                    except ValueError:
+                        logger.warning("跳过不安全的历史图片路径: %s", fname)
+                        continue
+                    missing_hash_items.append((rid, str(path)))
+
+        raw_holder = [image_data]
+        del image_data
 
         def worker():
             self._enqueue_event("image_ingest_progress", suffix="图片处理中…")
 
             try:
-                stream = BytesIO(image_data)
+                raw_bytes = raw_holder.pop()
+                stream = BytesIO(raw_bytes)
+                del raw_bytes
                 with Image.open(stream) as img:
-                    img_copy = img.copy()
-                stream.close()
-                del stream
-
-                incoming_hash = self._compute_image_hash_from_pil(img_copy)
-                if not incoming_hash:
-                    raise RuntimeError("image hash failed")
-
-                buf = BytesIO()
-                img_copy.save(buf, format="PNG")
-                png_bytes = buf.getvalue()
-                buf.close()
-                img_copy.close()
-                del img_copy, buf
+                    img.load()
+                    stream.close()
+                    del stream
+                    incoming_hash = self._compute_image_hash_from_pil(img)
+                    if not incoming_hash:
+                        raise RuntimeError("image hash failed")
+                    buf = BytesIO()
+                    img.save(buf, format="PNG")
+                    png_bytes = buf.getvalue()
+                    buf.close()
+                    del buf
             except Exception as e:
                 logger.exception("处理剪贴板图片失败")
                 self._enqueue_event("image_ingest_failed", message=str(e))
@@ -4527,16 +4765,17 @@ class ClipboardLoggerApp:
             return
 
         now_ts = self._now_timestamp()
-        previous_history = self.clipboard_history
-        result = dedupe_rules.apply_new_image_hash(
-            self.clipboard_history,
-            image_hash=str(incoming_hash),
-            now_ts=now_ts,
-            uuid_fn=lambda: str(uuid.uuid4()),
-        )
+        hash_str = str(incoming_hash)
+        fast_created_record = None
+        removed_image_filenames = []
 
-        created_filename = result.created_image_filename
-        if created_filename:
+        if (
+            hasattr(self, "_is_record_index_synced")
+            and self._is_record_index_synced()
+            and hash_str not in self._image_hash_to_ids
+        ):
+            new_id = str(uuid.uuid4())
+            created_filename = f"{new_id}.png"
             img_path = self._resolve_image_path(created_filename)
             try:
                 with open(img_path, "wb") as f:
@@ -4544,16 +4783,57 @@ class ClipboardLoggerApp:
             except Exception as e:
                 logger.exception("保存剪贴板图片失败")
                 messagebox.showerror("错误", f"保存图片失败: {e}", parent=self.root)
-                self.clipboard_history = previous_history
                 return
+            fast_created_record = {
+                "id": new_id,
+                "timestamp": now_ts,
+                "content": created_filename,
+                "type": "image",
+                "pinned": False,
+                "folder_id": None,
+                "image_hash": hash_str,
+            }
+            self.clipboard_history.append(fast_created_record)
+            self._index_add_record(fast_created_record)
+        else:
+            previous_history = self.clipboard_history
+            result = dedupe_rules.apply_new_image_hash(
+                self.clipboard_history,
+                image_hash=hash_str,
+                now_ts=now_ts,
+                uuid_fn=lambda: str(uuid.uuid4()),
+            )
 
-        self.clipboard_history = result.history
-        self._rebuild_record_index()
-        self._cleanup_removed_image_files(result.removed_image_filenames)
+            created_filename = result.created_image_filename
+            if created_filename:
+                img_path = self._resolve_image_path(created_filename)
+                try:
+                    with open(img_path, "wb") as f:
+                        f.write(png_bytes or b"")
+                except Exception as e:
+                    logger.exception("保存剪贴板图片失败")
+                    messagebox.showerror("错误", f"保存图片失败: {e}", parent=self.root)
+                    self.clipboard_history = previous_history
+                    return
+
+            self.clipboard_history = result.history
+            self._rebuild_record_index()
+            removed_image_filenames = result.removed_image_filenames
+            if (
+                len(result.created_ids) == 1
+                and not result.updated_ids
+                and not result.removed_ids
+            ):
+                fast_created_record = self._record_by_id.get(result.created_ids[0])
+
+        if removed_image_filenames:
+            self._cleanup_removed_image_files(removed_image_filenames)
 
         if self._is_window_hidden():
             self._tree_trimmed = True
             self._schedule_idle_memory_trim(delay_ms=HIDDEN_POST_SAVE_TRIM_DELAY_MS)
+        elif fast_created_record is not None and not getattr(self, "_tree_trimmed", False):
+            self._apply_incremental_new_record_ui(fast_created_record)
         else:
             self.refresh_folder_list(keep_selection=True)
             self.refresh_tree_view(keep_selection=False, keep_yview=True)
