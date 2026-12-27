@@ -725,5 +725,101 @@ def test_set_autostart_syncs_var_tray_and_statusbar(monkeypatch):
     assert "关闭开机自启" in status_texts[-1]
 
 
+def test_viewport_lazy_thumbnails_restore_after_offscreen_eviction(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(clipboard_logger_gui, "THUMBNAIL_CACHE_MAX_SIZE", 5)
+    monkeypatch.setattr(clipboard_logger_gui, "THUMBNAIL_VIEWPORT_BUFFER", 1)
+
+    total_rows = 20
+    row_ids = [f"img-{i}" for i in range(total_rows)]
+    row_images = {iid: "" for iid in row_ids}
+    yview_state = {"range": (0.0, 0.15)}  # 初始视口在前几行
+
+    class FakeTree:
+        def get_children(self):
+            return tuple(row_ids)
+
+        def yview(self):
+            return yview_state["range"]
+
+        def winfo_height(self):
+            return 300
+
+        def item(self, iid, option=None, **kw):
+            if option == "image":
+                return row_images[iid]
+            if "image" in kw:
+                row_images[iid] = kw["image"]
+            return None
+
+    app = type("App", (), {})()
+    app.tree = FakeTree()
+    app.thumbnail_cache = OrderedDict()
+    app._image_row_paths = {iid: f"/tmp/{iid}.png" for iid in row_ids}
+    app._path_to_row_ids = {f"/tmp/{iid}.png": {iid} for iid in row_ids}
+    app._attached_thumb_rows = set()
+    app._thumb_load_after_id = None
+    app._get_tree_rowheight = lambda: 54
+    app._get_visible_row_slice = MethodType(ClipboardLoggerApp._get_visible_row_slice, app)
+    app._evict_offscreen_thumbnails = MethodType(ClipboardLoggerApp._evict_offscreen_thumbnails, app)
+
+    def fake_create(path, *, protected_paths=None):
+        if path in app.thumbnail_cache:
+            app.thumbnail_cache.move_to_end(path)
+            return app.thumbnail_cache[path]
+        token = f"photo:{path}"
+        app.thumbnail_cache[path] = token
+        protected = set(protected_paths or ())
+        protected.add(path)
+        app._evict_offscreen_thumbnails(protected)
+        return token
+
+    app.create_thumbnail = fake_create
+
+    # 1. 顶部视口加载：前 4 行应全部有图，后排尚未解码
+    ClipboardLoggerApp._load_visible_thumbnails(app)
+    assert row_images["img-0"] == "photo:/tmp/img-0.png"
+    assert row_images["img-2"] == "photo:/tmp/img-2.png"
+    assert row_images["img-19"] == ""
+
+    # 2. 滚到底部：底部图片加载并淘汰顶部离屏缓存
+    yview_state["range"] = (0.85, 1.0)
+    ClipboardLoggerApp._load_visible_thumbnails(app)
+    assert row_images["img-19"] == "photo:/tmp/img-19.png"
+    assert len(app.thumbnail_cache) <= 5
+    assert "img-0" not in app._attached_thumb_rows
+
+    # 3. 滚回顶部：顶部前排图片自动恢复显示，不会变空白
+    yview_state["range"] = (0.0, 0.15)
+    ClipboardLoggerApp._load_visible_thumbnails(app)
+    assert row_images["img-0"] == "photo:/tmp/img-0.png"
+    assert row_images["img-1"] == "photo:/tmp/img-1.png"
+    assert "img-0" in app._attached_thumb_rows
+
+
+def test_evict_offscreen_thumbnails_never_evicts_protected_visible_paths(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(clipboard_logger_gui, "THUMBNAIL_CACHE_MAX_SIZE", 2)
+
+    app = type("App", (), {})()
+    app.tree = None
+    app.thumbnail_cache = OrderedDict(
+        [("p1.png", "t1"), ("p2.png", "t2"), ("p3.png", "t3")]
+    )
+    app._path_to_row_ids = {"p1.png": {"r1"}, "p2.png": {"r2"}, "p3.png": {"r3"}}
+    app._attached_thumb_rows = {"r1", "r2", "r3"}
+
+    # p1 和 p3 受视口保护，必须只淘汰 p2
+    ClipboardLoggerApp._evict_offscreen_thumbnails(app, {"p1.png", "p3.png"})
+
+    assert list(app.thumbnail_cache.keys()) == ["p1.png", "p3.png"]
+    assert "r2" not in app._attached_thumb_rows
+    assert "r1" in app._attached_thumb_rows
+    assert "r3" in app._attached_thumb_rows
+
+
+
 
 

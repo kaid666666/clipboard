@@ -39,12 +39,13 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.7.0"
+APP_VERSION = "6.7.1"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
 MONO_FONT = "Consolas" if sys.platform == "win32" else "TkFixedFont"
-THUMBNAIL_CACHE_MAX_SIZE = 150
+THUMBNAIL_CACHE_MAX_SIZE = 160
+THUMBNAIL_VIEWPORT_BUFFER = 20
 IDLE_MEMORY_TRIM_DELAY_MS = 10000
 EVENT_POLL_ACTIVE_MS = 100
 EVENT_POLL_IDLE_MS = 350
@@ -133,8 +134,12 @@ class ClipboardLoggerApp:
         self._last_window_size = (width, height)
         root.geometry(f"{width}x{height}")
 
-        # 缩略图有界 LRU 缓存与待机内存回收状态
+        # 缩略图有界 LRU 缓存、视口按需加载索引与待机内存回收状态
         self.thumbnail_cache = OrderedDict()
+        self._image_row_paths = {}
+        self._path_to_row_ids = {}
+        self._attached_thumb_rows = set()
+        self._thumb_load_after_id = None
         self._thumbnails_trimmed = False
         self._memory_trim_after_id = None
 
@@ -616,8 +621,13 @@ class ClipboardLoggerApp:
         self.tree_scrollbar = ttk.Scrollbar(
             self.scroll_frame, orient="vertical", command=self.tree.yview
         )
-        self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
+        self.tree.configure(yscrollcommand=self._on_tree_yscroll)
         self.tree_scrollbar.pack(side="top", fill="y", expand=True)
+        self.tree.bind(
+            "<Configure>",
+            lambda _e: self._schedule_visible_thumbnails(delay_ms=40),
+            add="+",
+        )
 
         self.btn_scroll_bottom = tk.Button(
             self.scroll_frame,
@@ -1077,6 +1087,8 @@ class ClipboardLoggerApp:
             except Exception:
                 pass
             self.thumbnail_cache.clear()
+            if hasattr(self, "_attached_thumb_rows"):
+                self._attached_thumb_rows.clear()
             self._thumbnails_trimmed = True
 
         gc.collect()
@@ -1275,6 +1287,8 @@ class ClipboardLoggerApp:
             self.theme_var.set(theme_name)
         if changed and hasattr(self, "thumbnail_cache"):
             self.thumbnail_cache.clear()
+        if changed and hasattr(self, "_attached_thumb_rows"):
+            self._attached_thumb_rows.clear()
         self.apply_theme()
         if changed and hasattr(self, "tree"):
             self.refresh_tree_view(keep_selection=True, keep_yview=True)
@@ -1338,6 +1352,8 @@ class ClipboardLoggerApp:
         if preset.get("thumbnail_size"):
             self.thumbnail_size = preset["thumbnail_size"]
         self.thumbnail_cache = OrderedDict()
+        if hasattr(self, "_attached_thumb_rows"):
+            self._attached_thumb_rows.clear()
 
         try:
             self.button_frame.configure(
@@ -2353,13 +2369,19 @@ class ClipboardLoggerApp:
             img_path = self._resolve_image_path(img_filename)
             img_exists = bool(img_path and os.path.exists(img_path))
             display_text = self._format_record_display_text(record, image_exists=img_exists)
-            thumbnail = self.create_thumbnail(img_path) if img_exists else None
+            cached_thumb = ""
+            if img_exists and img_path:
+                self._image_row_paths[record_id] = img_path
+                self._path_to_row_ids.setdefault(img_path, set()).add(record_id)
+                if img_path in self.thumbnail_cache:
+                    cached_thumb = self.thumbnail_cache[img_path]
+                    self._attached_thumb_rows.add(record_id)
             self.tree.insert(
                 "",
                 "end",
                 iid=record_id,
                 text="",
-                image=thumbnail or "",
+                image=cached_thumb,
                 values=(type_label, timestamp, display_text),
                 tags=tags,
             )
@@ -2638,6 +2660,13 @@ class ClipboardLoggerApp:
                 except Exception:
                     pass
 
+        if hasattr(self, "_image_row_paths"):
+            self._image_row_paths.clear()
+        if hasattr(self, "_path_to_row_ids"):
+            self._path_to_row_ids.clear()
+        if hasattr(self, "_attached_thumb_rows"):
+            self._attached_thumb_rows.clear()
+
         query = self._get_filter_query()
         visible_records = [
             record
@@ -2662,8 +2691,99 @@ class ClipboardLoggerApp:
             except Exception:
                 pass
 
+        self._load_visible_thumbnails()
+        self._schedule_visible_thumbnails(delay_ms=60)
         self._update_tree_overview(len(visible_records))
         self._update_pin_ui()
+
+    def _on_tree_yscroll(self, first, last):
+        try:
+            self.tree_scrollbar.set(first, last)
+        except Exception:
+            pass
+        self._schedule_visible_thumbnails(delay_ms=25)
+
+    def _schedule_visible_thumbnails(self, delay_ms=25):
+        if not getattr(self, "_image_row_paths", None):
+            return
+        if not hasattr(self, "root") or not hasattr(self.root, "after"):
+            return
+        after_id = getattr(self, "_thumb_load_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        try:
+            self._thumb_load_after_id = self.root.after(
+                delay_ms, self._load_visible_thumbnails
+            )
+        except Exception:
+            self._thumb_load_after_id = None
+
+    def _get_visible_row_slice(self, total):
+        if total <= 0:
+            return 0, 0
+        try:
+            first_frac, last_frac = self.tree.yview()
+            first_frac = max(0.0, min(1.0, float(first_frac)))
+            last_frac = max(first_frac, min(1.0, float(last_frac)))
+        except Exception:
+            first_frac, last_frac = 0.0, 1.0
+
+        # 窗口尚未完成首次布局时 yview 可能返回 (0.0, 1.0)，按视口估计高度截断首批渲染数量
+        if first_frac <= 0.0 and last_frac >= 1.0 and total > 60:
+            try:
+                tree_h = int(self.tree.winfo_height())
+            except Exception:
+                tree_h = 0
+            row_h = max(20, int(self._get_tree_rowheight()))
+            est_rows = max(20, (tree_h // row_h) + 2) if tree_h > 40 else 30
+            return 0, min(total, est_rows + THUMBNAIL_VIEWPORT_BUFFER)
+
+        start = max(0, int(first_frac * total) - THUMBNAIL_VIEWPORT_BUFFER)
+        end = min(total, int(last_frac * total + 0.999) + THUMBNAIL_VIEWPORT_BUFFER)
+        return start, end
+
+    def _load_visible_thumbnails(self):
+        self._thumb_load_after_id = None
+        image_rows = getattr(self, "_image_row_paths", None)
+        if not image_rows:
+            return
+        try:
+            children = self.tree.get_children()
+        except Exception:
+            return
+        total = len(children)
+        if total == 0:
+            return
+
+        start, end = self._get_visible_row_slice(total)
+        window_ids = children[start:end]
+        protected_paths = {
+            image_rows[iid] for iid in window_ids if iid in image_rows
+        }
+
+        attached = getattr(self, "_attached_thumb_rows", None)
+        if attached is None:
+            attached = set()
+            self._attached_thumb_rows = attached
+
+        for iid in window_ids:
+            img_path = image_rows.get(iid)
+            if not img_path:
+                continue
+            if iid in attached and img_path in self.thumbnail_cache:
+                if hasattr(self.thumbnail_cache, "move_to_end"):
+                    self.thumbnail_cache.move_to_end(img_path)
+                continue
+            thumb = self.create_thumbnail(img_path, protected_paths=protected_paths)
+            if thumb is not None:
+                try:
+                    self.tree.item(iid, image=thumb, text="")
+                    attached.add(iid)
+                except Exception:
+                    pass
 
     def _set_record_pinned(self, record_id, pinned):
         record = self.get_record_by_id(record_id)
@@ -2935,6 +3055,7 @@ class ClipboardLoggerApp:
         if children:
             self.tree.see(children[0])
             self.tree.yview_moveto(0)
+            self._schedule_visible_thumbnails(delay_ms=10)
 
     def scroll_to_bottom(self):
         """滚动列表到底部"""
@@ -2942,6 +3063,7 @@ class ClipboardLoggerApp:
         if children:
             self.tree.see(children[-1])
             self.tree.yview_moveto(1)
+            self._schedule_visible_thumbnails(delay_ms=10)
 
     def open_log_file(self):
         self._hide_context_menu()
@@ -3076,6 +3198,16 @@ class ClipboardLoggerApp:
             self.tree.delete(record_id)
         except Exception:
             pass
+        if hasattr(self, "_image_row_paths"):
+            old_path = self._image_row_paths.pop(record_id, None)
+            if old_path and hasattr(self, "_path_to_row_ids"):
+                row_set = self._path_to_row_ids.get(old_path)
+                if row_set is not None:
+                    row_set.discard(record_id)
+                    if not row_set:
+                        self._path_to_row_ids.pop(old_path, None)
+        if hasattr(self, "_attached_thumb_rows"):
+            self._attached_thumb_rows.discard(record_id)
         self.refresh_folder_list(keep_selection=True)
         try:
             visible_count = len(self.tree.get_children())
@@ -3606,6 +3738,12 @@ class ClipboardLoggerApp:
                 self._rebuild_record_index()
                 self._cleanup_removed_image_files(image_filenames)
                 self.thumbnail_cache = OrderedDict()
+                if hasattr(self, "_image_row_paths"):
+                    self._image_row_paths.clear()
+                if hasattr(self, "_path_to_row_ids"):
+                    self._path_to_row_ids.clear()
+                if hasattr(self, "_attached_thumb_rows"):
+                    self._attached_thumb_rows.clear()
                 self.tree.delete(*self.tree.get_children())
                 self._update_tree_overview(0)
                 self._update_pin_ui()
@@ -3943,8 +4081,33 @@ class ClipboardLoggerApp:
             pass
         return default
 
-    def create_thumbnail(self, img_path):
-        """创建图片缩略图（带主题背景色与有界 LRU 缓存）。"""
+    def _evict_offscreen_thumbnails(self, protected_paths=None):
+        """淘汰超限的离屏缩略图，同时先解除 Treeview 引用，绝不淘汰当前视口内图片。"""
+        protected = protected_paths or set()
+        if len(self.thumbnail_cache) <= THUMBNAIL_CACHE_MAX_SIZE:
+            return
+
+        path_to_rows = getattr(self, "_path_to_row_ids", {})
+        attached = getattr(self, "_attached_thumb_rows", set())
+        tree = getattr(self, "tree", None)
+
+        for candidate in list(self.thumbnail_cache.keys()):
+            if len(self.thumbnail_cache) <= THUMBNAIL_CACHE_MAX_SIZE:
+                break
+            if candidate in protected:
+                continue
+            for iid in list(path_to_rows.get(candidate, ())):
+                if iid in attached:
+                    if tree is not None:
+                        try:
+                            tree.item(iid, image="")
+                        except Exception:
+                            pass
+                    attached.discard(iid)
+            self.thumbnail_cache.pop(candidate, None)
+
+    def create_thumbnail(self, img_path, *, protected_paths=None):
+        """创建图片缩略图（带主题背景色、有界 LRU 缓存与视口保护淘汰）。"""
         try:
             # 检查缓存并更新 LRU 顺序
             if img_path in self.thumbnail_cache:
@@ -3975,11 +4138,9 @@ class ClipboardLoggerApp:
 
             photo = ImageTk.PhotoImage(bg)
             self.thumbnail_cache[img_path] = photo
-            while len(self.thumbnail_cache) > THUMBNAIL_CACHE_MAX_SIZE:
-                if hasattr(self.thumbnail_cache, "popitem"):
-                    self.thumbnail_cache.popitem(last=False)
-                else:
-                    self.thumbnail_cache.pop(next(iter(self.thumbnail_cache)))
+            protected = set(protected_paths or ())
+            protected.add(img_path)
+            self._evict_offscreen_thumbnails(protected)
             return photo
         except Exception as e:
             print(f"创建缩略图失败: {e}")
