@@ -3,6 +3,8 @@ import queue
 from collections import deque
 from types import MethodType
 
+import pytest
+
 import clipboard_logger_gui
 from clipboard_logger_gui import ClipboardLoggerApp
 
@@ -1115,21 +1117,36 @@ def test_right_double_click_deletes_without_confirm_and_prevents_accidental_chai
     assert ("menu", (10, 20)) in calls
 
 
-def test_modern_vertical_scrollbar_enforces_visible_min_thumb_and_maps_drag():
+@pytest.fixture(scope="module")
+def shared_tk_root():
     import tkinter as tk
 
-    moved = []
     root = tk.Tk()
     root.withdraw()
     try:
+        yield root
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_modern_vertical_scrollbar_enforces_visible_min_thumb_and_maps_drag(shared_tk_root):
+    import tkinter as tk
+
+    moved = []
+    win = tk.Toplevel(shared_tk_root)
+    win.withdraw()
+    try:
         sb = clipboard_logger_gui.ModernVerticalScrollbar(
-            root,
+            win,
             command=lambda *args: moved.append(args),
             width=14,
             min_thumb_height=44,
         )
         sb.place(x=0, y=0, width=14, height=400)
-        root.update_idletasks()
+        win.update_idletasks()
 
         # 模拟 3000 行（可视占比仅 0.4%），滑块仍保持至少 44px 高度
         sb.set(0.0, 0.004)
@@ -1149,10 +1166,15 @@ def test_modern_vertical_scrollbar_enforces_visible_min_thumb_and_maps_drag():
         sb.set(0.0, 1.0)
         assert sb._thumb_bottom - sb._thumb_top == 0
     finally:
-        root.destroy()
+        try:
+            win.destroy()
+        except Exception:
+            pass
 
 
-def test_real_tk_right_double_click_deletes_row_without_opening_menu(monkeypatch):
+def test_real_tk_right_double_click_deletes_row_without_opening_menu(
+    monkeypatch, shared_tk_root
+):
     import tkinter as tk
 
     monkeypatch.setattr(ClipboardLoggerApp, "create_tray_icon", lambda self: None)
@@ -1161,10 +1183,10 @@ def test_real_tk_right_double_click_deletes_row_without_opening_menu(monkeypatch
     monkeypatch.setattr(ClipboardLoggerApp, "save_log", lambda self, immediate=False: None)
     monkeypatch.setattr(clipboard_logger_gui, "RIGHT_DOUBLE_CLICK_MS", 80)
 
-    root = tk.Tk()
+    win = tk.Toplevel(shared_tk_root)
     try:
-        app = ClipboardLoggerApp(root)
-        root.geometry("900x560")
+        app = ClipboardLoggerApp(win)
+        win.geometry("900x560")
         menu_opened = []
         app._show_context_menu_now = lambda x, y: menu_opened.append((x, y))
         app.clipboard_history = [
@@ -1173,7 +1195,7 @@ def test_real_tk_right_double_click_deletes_row_without_opening_menu(monkeypatch
         ]
         app._rebuild_record_index()
         app.refresh_tree_view(keep_selection=False, keep_yview=False)
-        root.update()
+        win.update()
 
         bbox = app.tree.bbox("row-1")
         assert bbox, "row-1 should be visible"
@@ -1187,11 +1209,12 @@ def test_real_tk_right_double_click_deletes_row_without_opening_menu(monkeypatch
         app.tree.event_generate("<ButtonRelease-3>", x=click_x, y=click_y, time=1140)
         app.tree.event_generate("<ButtonPress-3>", x=click_x, y=click_y, time=1240)
         app.tree.event_generate("<ButtonRelease-3>", x=click_x, y=click_y, time=1260)
-        root.update()
+        win.update()
 
         # 等待超过右键菜单延迟，确保菜单没有延迟弹出
-        root.after(120, root.quit)
-        root.mainloop()
+        done = tk.BooleanVar(master=win, value=False)
+        win.after(120, lambda: done.set(True))
+        win.wait_variable(done)
 
         remaining_ids = [r["id"] for r in app.clipboard_history]
         assert remaining_ids == ["row-2"]
@@ -1200,7 +1223,7 @@ def test_real_tk_right_double_click_deletes_row_without_opening_menu(monkeypatch
         assert menu_opened == []
     finally:
         try:
-            root.destroy()
+            win.destroy()
         except Exception:
             pass
 
