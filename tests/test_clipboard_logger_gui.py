@@ -895,6 +895,135 @@ def test_trim_process_working_set_succeeds_on_windows():
         assert clipboard_logger_gui.trim_process_working_set() is False
 
 
+def test_paned_sash_drag_uses_clamped_proxy_and_commits_once():
+    calls = []
+
+    class FakePaned:
+        def identify(self, x, y):
+            return (0, "sash") if 520 <= x <= 532 else ""
+
+        def sash_coord(self, index):
+            return (525, 0)
+
+        def winfo_width(self):
+            return 800
+
+        def cget(self, key):
+            return {"sashwidth": 2, "sashpad": 3}[key]
+
+        def proxy_place(self, x, y):
+            calls.append(("proxy_place", x, y))
+
+        def proxy_forget(self):
+            calls.append(("proxy_forget",))
+
+        def sash_place(self, index, x, y):
+            calls.append(("sash_place", index, x, y))
+
+    app = type("App", (), {})()
+    app.main_paned = FakePaned()
+    app.root = type("Root", (), {"update_idletasks": lambda self: calls.append(("idle",))})()
+    app._sash_drag = None
+    app._clamp_sash_x = MethodType(ClipboardLoggerApp._clamp_sash_x, app)
+
+    ev = lambda x, y=100: type("E", (), {"x": x, "y": y})()
+
+    # 点击非分割线区域直接透传
+    assert ClipboardLoggerApp._on_paned_press(app, ev(100)) is None
+    assert app._sash_drag is None
+
+    # 点击分割线：放置代理参考线，不触发实时 sash_place
+    assert ClipboardLoggerApp._on_paned_press(app, ev(526)) == "break"
+    assert calls[-1] == ("proxy_place", 525, 0)
+
+    # 拖过左侧下限：被严格钳制在 TREE_PANE_MINSIZE + sashpad = 423
+    assert ClipboardLoggerApp._on_paned_drag(app, ev(50)) == "break"
+    assert calls[-1] == ("proxy_place", clipboard_logger_gui.TREE_PANE_MINSIZE + 3, 0)
+
+    # 拖过右侧上限：被严格钳制在 800 - SIDE_PANE_MINSIZE - 2 - 3 = 559
+    assert ClipboardLoggerApp._on_paned_drag(app, ev(780)) == "break"
+    expected_max = 800 - clipboard_logger_gui.SIDE_PANE_MINSIZE - 2 - 3
+    assert calls[-1] == ("proxy_place", expected_max, 0)
+
+    # 拖动期间零次 sash_place；释放时仅提交一次并刷新空闲绘制
+    assert not any(c[0] == "sash_place" for c in calls)
+    assert ClipboardLoggerApp._on_paned_release(app, ev(780)) == "break"
+    assert ("proxy_forget",) in calls
+    assert ("sash_place", 0, expected_max, 0) in calls
+    assert ("idle",) in calls
+    assert app._sash_drag is None
+
+    # Escape 取消拖动不提交 sash_place
+    calls.clear()
+    assert ClipboardLoggerApp._on_paned_press(app, ev(526)) == "break"
+    assert ClipboardLoggerApp._cancel_paned_drag(app) == "break"
+    assert calls[-1] == ("proxy_forget",)
+    assert not any(c[0] == "sash_place" for c in calls)
+
+
+def test_configure_handlers_ignore_child_and_width_only_storms():
+    scheduled_density = []
+    scheduled_thumbs = []
+    wrap_updates = []
+
+    root = type(
+        "Root",
+        (),
+        {
+            "state": lambda self: "normal",
+            "after_cancel": lambda self, aid: None,
+            "after": lambda self, ms, fn: scheduled_density.append(ms) or "aid",
+        },
+    )()
+    child_widget = object()
+    actions_panel = object()
+
+    app = type("App", (), {})()
+    app.root = root
+    app.actions_panel = actions_panel
+    app.selection_context_label = type(
+        "Lbl", (), {"configure": lambda self, **kw: wrap_updates.append(kw["wraplength"])}
+    )()
+    app._density_after_id = None
+    app._last_window_size = (900, 600)
+    app._last_tree_viewport_height = None
+    app._last_actions_wraplength = 220
+    app._apply_density_from_state = lambda: None
+    app._schedule_visible_thumbnails = lambda delay_ms=25: scheduled_thumbs.append(delay_ms)
+
+    # 子控件 Configure 不应触发根窗口密度重算
+    ClipboardLoggerApp._on_root_configure_density(
+        app, type("E", (), {"widget": child_widget, "width": 500, "height": 400})()
+    )
+    assert scheduled_density == []
+
+    # 根窗口自身 Configure 才记录尺寸与防抖更新
+    ClipboardLoggerApp._on_root_configure_density(
+        app, type("E", (), {"widget": root, "width": 1024, "height": 700})()
+    )
+    assert app._last_window_size == (1024, 700)
+    assert len(scheduled_density) == 1
+
+    # Treeview 仅宽度变化不触发缩略图视口扫描，高度变化才触发
+    ClipboardLoggerApp._on_tree_configure(app, type("E", (), {"width": 600, "height": 400})())
+    ClipboardLoggerApp._on_tree_configure(app, type("E", (), {"width": 520, "height": 400})())
+    ClipboardLoggerApp._on_tree_configure(app, type("E", (), {"width": 450, "height": 400})())
+    assert len(scheduled_thumbs) == 1
+    ClipboardLoggerApp._on_tree_configure(app, type("E", (), {"width": 450, "height": 480})())
+    assert len(scheduled_thumbs) == 2
+
+    # 右侧操作卡宽度显著变化才更新 wraplength，微小抖动忽略
+    ClipboardLoggerApp._on_actions_panel_configure(
+        app, type("E", (), {"widget": actions_panel, "width": 246})()
+    )
+    assert wrap_updates == []
+    ClipboardLoggerApp._on_actions_panel_configure(
+        app, type("E", (), {"widget": actions_panel, "width": 320})()
+    )
+    assert wrap_updates == [296]
+
+
+
 
 
 

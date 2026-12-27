@@ -38,7 +38,7 @@ except ImportError:
 
 UNCATEGORIZED_FOLDER_ID = "__uncategorized__"
 QUIT_WAIT_TIMEOUT_SECONDS = 8.0
-APP_VERSION = "6.8.0"
+APP_VERSION = "6.8.1"
 APP_AUTHOR = "kaid666666"
 APP_REPO_URL = "https://github.com/kaid666666/clipboard"
 UI_FONT = "Microsoft YaHei UI" if sys.platform == "win32" else "Segoe UI"
@@ -49,6 +49,9 @@ IDLE_MEMORY_TRIM_DELAY_MS = 10000
 EVENT_POLL_ACTIVE_MS = 100
 EVENT_POLL_IDLE_MS = 350
 CLIPBOARD_POLL_INTERVAL_SECONDS = 0.6
+TREE_PANE_MINSIZE = 420
+SIDE_PANE_MINSIZE = 236
+SIDE_PANE_DEFAULT_WIDTH = 264
 
 
 def enable_windows_dpi_awareness():
@@ -160,6 +163,9 @@ class ClipboardLoggerApp:
         self._tree_trimmed = False
         self._saved_view_before_trim = None
         self._memory_trim_after_id = None
+        self._sash_drag = None
+        self._last_tree_viewport_height = None
+        self._last_actions_wraplength = 220
 
         # UI 密度（非最大化更紧凑，最大化更舒展）
         self._density_after_id = None
@@ -494,8 +500,18 @@ class ClipboardLoggerApp:
         self.statusbar_divider.pack(side=tk.BOTTOM, fill=tk.X)
 
         # 主区域：左侧筛选+列表卡片 + 右侧分类+快捷操作卡片（无需切 Tab）
+        # 使用非实时代理分割线（opaqueresize=False）+ 2px 主题色参考线，避免 Win32 Tk 拖动时多子窗口重绘撕裂与错位
         self.main_paned = tk.PanedWindow(
-            root, orient=tk.HORIZONTAL, sashrelief=tk.FLAT, sashwidth=8, bd=0
+            root,
+            orient=tk.HORIZONTAL,
+            sashrelief=tk.FLAT,
+            sashwidth=2,
+            sashpad=3,
+            sashcursor="sb_h_double_arrow",
+            opaqueresize=False,
+            proxyrelief=tk.FLAT,
+            proxyborderwidth=0,
+            bd=0,
         )
         self.main_paned.pack(
             padx=preset["main_paned_padx"],
@@ -505,13 +521,26 @@ class ClipboardLoggerApp:
         )
 
         self.tree_frame = tk.Frame(self.main_paned, bd=0, highlightthickness=1)
-        self.side_panel = tk.Frame(self.main_paned, width=264)
-        self.main_paned.add(self.tree_frame, stretch="always")
-        self.main_paned.add(self.side_panel, stretch="never", minsize=236)
+        self.side_panel = tk.Frame(self.main_paned, width=SIDE_PANE_DEFAULT_WIDTH)
+        self.main_paned.add(self.tree_frame, stretch="always", minsize=TREE_PANE_MINSIZE)
+        self.main_paned.add(
+            self.side_panel,
+            stretch="never",
+            minsize=SIDE_PANE_MINSIZE,
+            width=SIDE_PANE_DEFAULT_WIDTH,
+        )
+        self.main_paned.bind("<ButtonPress-1>", self._on_paned_press)
+        self.main_paned.bind("<B1-Motion>", self._on_paned_drag)
+        self.main_paned.bind("<ButtonRelease-1>", self._on_paned_release)
+        self.main_paned.bind("<Escape>", self._cancel_paned_drag)
 
         # ---- 左侧主卡片：顶部常驻搜索/筛选栏 + 统计条 + 列表 ----
         self.toolbar_frame = tk.Frame(self.tree_frame, padx=10, pady=8)
         self.toolbar_frame.pack(side="top", fill="x")
+        self.toolbar_frame.columnconfigure(0, weight=0)
+        self.toolbar_frame.columnconfigure(1, weight=1, minsize=90)
+        self.toolbar_frame.columnconfigure(2, weight=0)
+        self.toolbar_frame.columnconfigure(3, weight=0)
 
         self.side_search_title = tk.Label(
             self.toolbar_frame,
@@ -519,20 +548,23 @@ class ClipboardLoggerApp:
             anchor="w",
             font=(UI_FONT, 9, "bold"),
         )
-        self.side_search_title.pack(side="left", padx=(0, 6))
+        self.side_search_title.grid(row=0, column=0, sticky="w", padx=(0, 6))
 
         self.search_box_wrap = tk.Frame(self.toolbar_frame, bd=0, highlightthickness=1)
-        self.search_box_wrap.pack(side="left", fill="x", expand=True)
+        self.search_box_wrap.grid(row=0, column=1, sticky="ew")
+        self.search_box_wrap.columnconfigure(0, weight=1)
+        self.search_box_wrap.columnconfigure(1, weight=0)
 
         self.side_search_entry = tk.Entry(
             self.search_box_wrap,
             textvariable=self.search_var,
+            width=1,
             bd=0,
             relief="flat",
             highlightthickness=0,
             font=(UI_FONT, 9),
         )
-        self.side_search_entry.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
+        self.side_search_entry.grid(row=0, column=0, sticky="ew", padx=(8, 4), pady=4)
         self.search_var.trace_add("write", self._on_search_changed)
 
         self.btn_clear_search = tk.Button(
@@ -547,11 +579,11 @@ class ClipboardLoggerApp:
             relief="flat",
             cursor="hand2",
         )
-        self.btn_clear_search.pack(side="right", fill="y")
+        self.btn_clear_search.grid(row=0, column=1, sticky="ns")
         self._register_hover_button(self.btn_clear_search, role="input_ghost")
 
         self.side_search_controls = tk.Frame(self.toolbar_frame)
-        self.side_search_controls.pack(side="left", padx=(10, 0))
+        self.side_search_controls.grid(row=0, column=2, sticky="e", padx=(10, 0))
 
         self.chk_only_pinned = tk.Checkbutton(
             self.side_search_controls,
@@ -564,7 +596,7 @@ class ClipboardLoggerApp:
         self.chk_only_pinned.pack(side="left")
 
         self.sort_controls = tk.Frame(self.toolbar_frame)
-        self.sort_controls.pack(side="right", padx=(10, 0))
+        self.sort_controls.grid(row=0, column=3, sticky="e", padx=(10, 0))
         self.sort_label = tk.Label(
             self.sort_controls, text="排序", anchor="w", font=(UI_FONT, 9)
         )
@@ -643,7 +675,7 @@ class ClipboardLoggerApp:
         self.tree_scrollbar.pack(side="top", fill="y", expand=True)
         self.tree.bind(
             "<Configure>",
-            lambda _e: self._schedule_visible_thumbnails(delay_ms=40),
+            self._on_tree_configure,
             add="+",
         )
 
@@ -774,6 +806,7 @@ class ClipboardLoggerApp:
             self.side_panel_inner, padx=10, pady=8, bd=0, highlightthickness=1
         )
         self.actions_panel.pack(fill="x")
+        self.actions_panel.bind("<Configure>", self._on_actions_panel_configure, add="+")
 
         self.side_actions_title = tk.Label(
             self.actions_panel,
@@ -863,6 +896,7 @@ class ClipboardLoggerApp:
         self.root.bind_all("<Button-1>", self._hide_context_menu, add="+")
         self.root.bind_all("<MouseWheel>", self._hide_context_menu, add="+")
         self.root.bind_all("<Escape>", self._hide_context_menu, add="+")
+        self.root.bind_all("<Escape>", self._cancel_paned_drag, add="+")
         
         # 创建右键菜单
         self.context_menu = tk.Menu(root, tearoff=0)
@@ -1396,7 +1430,9 @@ class ClipboardLoggerApp:
         return max(20, thumb_h + int(preset.get("tree_row_pad", 6)))
 
     def _on_root_configure_density(self, event=None):
-        if event is not None and event.widget == self.root:
+        if event is not None and event.widget != self.root:
+            return
+        if event is not None:
             try:
                 if self.root.state() == "normal" and event.width >= 820 and event.height >= 460:
                     self._last_window_size = (int(event.width), int(event.height))
@@ -1408,6 +1444,113 @@ class ClipboardLoggerApp:
             except Exception:
                 pass
         self._density_after_id = self.root.after(150, self._apply_density_from_state)
+
+    def _on_tree_configure(self, event=None):
+        height = getattr(event, "height", None)
+        if height is not None:
+            try:
+                height = int(height)
+            except (TypeError, ValueError):
+                height = None
+        if height is not None:
+            if height == getattr(self, "_last_tree_viewport_height", None):
+                return
+            self._last_tree_viewport_height = height
+        self._schedule_visible_thumbnails(delay_ms=40)
+
+    def _on_actions_panel_configure(self, event=None):
+        if event is not None and event.widget != getattr(self, "actions_panel", None):
+            return
+        try:
+            width = int(getattr(event, "width", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if width <= 0:
+            return
+        target = max(180, width - 24)
+        last = int(getattr(self, "_last_actions_wraplength", 220) or 220)
+        if abs(target - last) < 8:
+            return
+        self._last_actions_wraplength = target
+        try:
+            self.selection_context_label.configure(wraplength=target)
+        except Exception:
+            pass
+
+    def _clamp_sash_x(self, raw_x):
+        try:
+            total_w = int(self.main_paned.winfo_width())
+            sash_w = int(self.main_paned.cget("sashwidth"))
+            sash_pad = int(self.main_paned.cget("sashpad"))
+        except Exception:
+            return int(raw_x)
+        if total_w <= 1:
+            return int(raw_x)
+        min_x = TREE_PANE_MINSIZE + sash_pad
+        max_x = max(min_x, total_w - SIDE_PANE_MINSIZE - sash_w - sash_pad)
+        return max(min_x, min(max_x, int(raw_x)))
+
+    def _on_paned_press(self, event):
+        try:
+            hit = self.main_paned.identify(event.x, event.y)
+        except Exception:
+            hit = None
+        if not hit or len(hit) < 2 or hit[1] != "sash":
+            return None
+        sash_index = int(hit[0])
+        try:
+            sx, _ = self.main_paned.sash_coord(sash_index)
+        except Exception:
+            return None
+        clamped_x = self._clamp_sash_x(sx)
+        self._sash_drag = {
+            "index": sash_index,
+            "offset_x": sx - event.x,
+            "x": clamped_x,
+        }
+        try:
+            self.main_paned.proxy_place(clamped_x, 0)
+        except Exception:
+            self._sash_drag = None
+            return None
+        return "break"
+
+    def _on_paned_drag(self, event):
+        drag = getattr(self, "_sash_drag", None)
+        if not drag:
+            return None
+        clamped_x = self._clamp_sash_x(event.x + drag["offset_x"])
+        drag["x"] = clamped_x
+        try:
+            self.main_paned.proxy_place(clamped_x, 0)
+        except Exception:
+            pass
+        return "break"
+
+    def _on_paned_release(self, event):
+        drag = getattr(self, "_sash_drag", None)
+        if not drag:
+            return None
+        self._sash_drag = None
+        final_x = self._clamp_sash_x(drag["x"])
+        try:
+            self.main_paned.proxy_forget()
+            self.main_paned.sash_place(drag["index"], final_x, 0)
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        return "break"
+
+    def _cancel_paned_drag(self, event=None):
+        drag = getattr(self, "_sash_drag", None)
+        if not drag:
+            return None
+        self._sash_drag = None
+        try:
+            self.main_paned.proxy_forget()
+        except Exception:
+            pass
+        return "break"
 
     def _apply_density_from_state(self):
         self._density_after_id = None
@@ -1543,7 +1686,10 @@ class ClipboardLoggerApp:
         except Exception:
             pass
         try:
-            self.main_paned.configure(bg=theme["bg"])
+            self.main_paned.configure(
+                bg=theme["bg"],
+                proxybackground=theme["primary_bg"],
+            )
             self.side_panel.configure(bg=theme["bg"])
             self.side_panel_inner.configure(bg=theme["bg"])
             self.side_help_hint.configure(bg=theme["bg"], fg=theme["muted_fg"])
